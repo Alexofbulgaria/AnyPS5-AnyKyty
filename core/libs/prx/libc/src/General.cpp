@@ -96,11 +96,26 @@ struct RestoreErrno {
     ~RestoreErrno() { errno = value; }
 };
 
+#ifdef _WIN32
+bool OnCurrentHostStack(std::uintptr_t start, std::size_t bytes) {
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto base = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+    const auto limit = std::max(reinterpret_cast<std::uintptr_t>(tib->StackLimit), reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)));
+    if (start < limit || start >= base || bytes > base - start) return false;
+    return !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(start), bytes) ||
+           GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(start, bytes);
+}
+#endif
+
 bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bool prepare = true) {
     const RestoreErrno restore;
     if (prepare) GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
 #ifdef _WIN32
     if (GuestArena::GuestArenaCopyOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
+    if (OnCurrentHostStack(reinterpret_cast<std::uintptr_t>(source), bytes)) {
+        std::memcpy(destination, source, bytes);
+        return true;
+    }
     SIZE_T copied = 0;
     return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
 #elif defined(__linux__)
@@ -1018,6 +1033,10 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (!guard.Open()) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
+    if (OnCurrentHostStack(start, bytes)) {
+        std::memcpy(destination, source, bytes);
+        return true;
+    }
     for (auto address = start; address < start + bytes;) {
         MEMORY_BASIC_INFORMATION memory{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
