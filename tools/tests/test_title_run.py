@@ -1508,6 +1508,44 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(len(attempts), 2)
         self.assertFalse(session.alive())
 
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows-specific")
+    def test_a_refused_job_assignment_fails_at_once_without_relaunching(self):
+        popen = subprocess.Popen
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(popen(*args, **kwargs))
+            return attempts[-1]
+
+        started = time.monotonic()
+        with patch.object(title_run.subprocess, "Popen", side_effect=start),                 patch.object(title_run.kernel32, "AssignProcessToJobObject", return_value=0),                 patch.object(title_run.ctypes, "get_last_error", return_value=5),                 self.assertRaises(OSError) as caught:
+            with title_run.running([sys.executable, "-c", "import time; time.sleep(60)"], Path.cwd(), dict(os.environ),
+                                   subprocess.DEVNULL, subprocess.DEVNULL):
+                pass
+        self.assertEqual(getattr(caught.exception, "winerror", None), 5)
+        self.assertNotIn("still in use", str(caught.exception))
+        self.assertEqual(len(attempts), 1)
+        self.assertLess(time.monotonic() - started, 5)
+        attempts[0].wait(10)
+        self.assertIsNotNone(attempts[0].poll())
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_a_stop_signal_ends_the_wait_for_a_held_executable(self):
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(args)
+            title_run.cancellation["pending"] = True
+            raise OSError(13, "The process cannot access the file because it is being used by another process", None, 32)
+
+        started = time.monotonic()
+        with patch.object(title_run.subprocess, "Popen", side_effect=start), self.assertRaises(KeyboardInterrupt):
+            with title_run.running([sys.executable, "-c", "pass"], Path.cwd(), dict(os.environ), subprocess.DEVNULL, subprocess.DEVNULL):
+                pass
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(title_run.cancellation["pending"])
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_a_stop_signal_cancels_and_the_previous_handler_returns(self):
         number = getattr(title_run.signal, title_run.STOP_SIGNALS[0])
         previous = title_run.signal.getsignal(number)
