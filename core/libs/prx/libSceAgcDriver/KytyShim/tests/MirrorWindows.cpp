@@ -20,6 +20,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -1639,6 +1640,71 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 	return failure;
 }
 
+const char* CheckGapsFollowImports(GraphicContext& graphics, uint64_t address) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       buffers = renderer.GetBufferCache();
+	const auto* view    = buffers.GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) {
+		g_unchecked = "the device does not import host memory";
+		return nullptr;
+	}
+	constexpr uint64_t Page = GuestHostView::PageSize;
+	using Gaps              = std::vector<std::pair<uint64_t, uint64_t>>;
+	bool       overlapped   = false;
+	const auto sources      = [&] {
+		Gaps gaps;
+		auto done = address;
+		view->ForEachSource(address, GuestBytes, [&](uint64_t begin, uint64_t bytes, vk::Buffer, uint64_t) {
+			if (begin < done) overlapped = true;
+			if (done < begin) gaps.emplace_back(done, begin);
+			done = begin + bytes;
+		});
+		if (done < address + GuestBytes) gaps.emplace_back(done, address + GuestBytes);
+		return gaps;
+	};
+	const auto gaps = [&] {
+		Gaps found;
+		view->ForEachGap(address, GuestBytes, [&](uint64_t from, uint64_t to) { found.emplace_back(from, to); });
+		return found;
+	};
+	const auto inside = [](const Gaps& found, uint64_t begin, uint64_t end) {
+		return std::ranges::any_of(found, [&](const auto& gap) { return gap.first <= begin && end <= gap.second; });
+	};
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < GuestBytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+	const auto cut    = address + 2 * Page;
+	const auto tail   = address + 5 * Page;
+	const auto verify = [&]() -> const char* {
+		if (!renderer.MapMemory(address, GuestBytes)) return "could not admit the fixture of cut imports";
+		renderer.PrepareBda(false, false);
+		if (view->Lookup(address) == 0) {
+			g_unchecked = "the driver did not import the guest memory of the fixture";
+			return nullptr;
+		}
+		if (gaps() != sources()) return "the gaps of fresh imports differ from the imports";
+		buffers.ForgetGuestMemory(cut, Page);
+		buffers.ForgetGuestMemory(tail, 2 * Page);
+		const auto after_cut = gaps();
+		if (after_cut != sources()) return "the gaps of cut imports differ from the imports kept beside the cuts";
+		if (!inside(after_cut, cut, cut + Page) || !inside(after_cut, tail, tail + 2 * Page)) return "a forgotten range is not a gap";
+		if (view->Lookup(address) == 0 || view->Lookup(address + GuestBytes - Page) == 0) return "a cut lost the imports beside it";
+		if (!renderer.MapMemory(cut, Page) || !renderer.MapMemory(tail, 2 * Page)) return "could not admit the cut ranges again";
+		renderer.PrepareBda(false, false);
+		if (gaps() != sources()) return "the gaps of imports made again differ from the imports";
+		renderer.UnmapMemory(address, GuestBytes);
+		if (gaps() != Gaps {{address, address + GuestBytes}} || sources() != gaps()) return "an unmapped fixture is not one gap";
+		return overlapped ? "two imports cover the same guest memory" : nullptr;
+	};
+	const auto* failure = verify();
+	Finish(scheduler);
+	renderer.UnmapMemory(address, GuestBytes);
+	return failure;
+}
+
 const char* CheckDisabledRayTracingPreparation(GraphicContext& graphics, uint64_t address) {
 	const auto ray_query = std::exchange(graphics.ray_query_enabled, false);
 	const auto native_ray = std::exchange(graphics.native_ray_tracing_enabled, false);
@@ -2475,6 +2541,7 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCut(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckGapsFollowImports(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, false);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
