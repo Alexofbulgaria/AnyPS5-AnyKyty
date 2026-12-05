@@ -565,6 +565,11 @@ int Run(GraphicContext& graphics) {
 			auto bad_magic = valid;
 			bad_magic[0] = 'X';
 			RefusedFile(graphics, dispatcher, big, path, bad_magic, "foreign-magic", 31u);
+			auto oversized_key = valid;
+			for (size_t i = 0; i < sizeof(uint32_t); i++) {
+				oversized_key[HeaderSize + i] = static_cast<char>(0xff);
+			}
+			RefusedFile(graphics, dispatcher, big, path, oversized_key, "oversized-key", 41u);
 
 			Check(Create(graphics, pipeline, small, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 			      "the small pipeline was not created");

@@ -343,8 +343,8 @@ constexpr size_t MaxComputeBinaryFile =
 
 bool IsDriverDictionary(const ComputeBinaryKey& key) {
 	constexpr std::string_view Marker = "_NVDICT_";
-	return std::string_view(reinterpret_cast<const char*>(key.bytes.data()), key.size).find(Marker) !=
-	       std::string_view::npos;
+	return key.Valid() && std::string_view(reinterpret_cast<const char*>(key.bytes.data()), key.size).find(Marker) !=
+	                          std::string_view::npos;
 }
 
 struct ComputeBinaryHandles {
