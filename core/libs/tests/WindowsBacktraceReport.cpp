@@ -114,11 +114,11 @@ DWORD WINAPI FaultReadingAddressEight(LPVOID) {
     std::exit(1);
 }
 
-int TestExitAfterReport() {
+int TestExitAfterReport(const wchar_t* childMode, const DWORD expectedCode) {
     wchar_t path[MAX_PATH];
     const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (length == 0 || length == MAX_PATH) return 1;
-    std::wstring command = L"\"" + std::wstring(path) + L"\" fault-then-wait";
+    std::wstring command = L"\"" + std::wstring(path) + L"\" " + childMode;
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION child{};
@@ -134,7 +134,7 @@ int TestExitAfterReport() {
     GetExitCodeProcess(child.hProcess, &code);
     CloseHandle(child.hProcess);
     std::fprintf(stderr, "the process ended with 0x%08lx\n", static_cast<unsigned long>(code));
-    return code == EXCEPTION_ACCESS_VIOLATION ? 0 : 1;
+    return code == expectedCode ? 0 : 1;
 }
 
 }
@@ -142,7 +142,13 @@ int TestExitAfterReport() {
 int main(int argc, char** argv) {
     if (__error_nid_postfix() == nullptr) return 1;
     if (argc == 2 && std::strcmp(argv[1], "repeat-fatal") == 0) return TestRepeatedFatal();
-    if (argc == 2 && std::strcmp(argv[1], "exit-after-report") == 0) return TestExitAfterReport();
+    if (argc == 2 && std::strcmp(argv[1], "exit-after-report") == 0) return TestExitAfterReport(L"fault-then-wait", EXCEPTION_ACCESS_VIOLATION);
+    if (argc == 2 && std::strcmp(argv[1], "abort-exits-after-report") == 0) return TestExitAfterReport(L"abort-now", STATUS_STACK_BUFFER_OVERRUN);
+    if (argc == 2 && std::strcmp(argv[1], "abort-now") == 0) {
+        std::fputs("aborting\n", stderr);
+        std::fflush(stderr);
+        std::abort();
+    }
     if (argc == 2 && std::strcmp(argv[1], "fault-then-wait") == 0) FaultThenWait();
     if (argc == 2 && std::strcmp(argv[1], "fault") == 0) FaultHoldingObject();
     if (argc == 2 && std::strncmp(argv[1], "guarded-", 8) == 0) GuardedWildFault(argv[1]);
