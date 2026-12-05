@@ -2475,7 +2475,7 @@ const char* CheckManyImports(GraphicContext& graphics) {
 }
 }
 
-extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
+extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only, bool gaps_only) {
 	Common::InitializeThreads();
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
@@ -2527,7 +2527,21 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 		std::fprintf(stderr, "%s: FAILED: could not map guest backing\n", Name);
 		return 1;
 	}
-	const auto  address = reinterpret_cast<uint64_t>(guest);
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	if (gaps_only) {
+		const auto* failure = CheckGapsFollowImports(graphics, address);
+		if (sceKernelMunmap(address, GuestBytes) != 0 && failure == nullptr) failure = "could not unmap guest backing";
+		if (failure != nullptr) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+		if (!g_unchecked.empty()) {
+			std::printf("%s: skipped, %s\n", Name, g_unchecked.c_str());
+			return 77;
+		}
+		std::printf("%s: gaps follow imports ok\n", Name);
+		return 0;
+	}
 	const auto* failure = CheckWindows(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
@@ -2541,7 +2555,6 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCut(graphics, address);
-	if (failure == nullptr && g_skipped.empty()) failure = CheckGapsFollowImports(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, false);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
