@@ -410,6 +410,32 @@ void RefuseUnframedFault(const std::uintptr_t rip) {
     TerminateProcess(GetCurrentProcess(), 1);
 }
 
+constexpr DWORD FatalReportMilliseconds = 20000;
+constexpr DWORD FatalExitGraceMilliseconds = 3000;
+
+HANDLE g_fatalReportWritten = nullptr;
+DWORD g_fatalExitCode = 0;
+
+DWORD WINAPI EndAfterFatalReport(LPVOID) {
+    WaitForSingleObject(g_fatalReportWritten, FatalReportMilliseconds);
+    Sleep(FatalExitGraceMilliseconds);
+    TerminateProcess(GetCurrentProcess(), g_fatalExitCode);
+    return 0;
+}
+
+void ArmFatalExit(const DWORD code) {
+    if (IsDebuggerPresent()) return;
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&EndAfterFatalReport), &self)) return;
+    g_fatalReportWritten = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_fatalReportWritten == nullptr) return;
+    g_fatalExitCode = code;
+    HANDLE thread = CreateThread(nullptr, 64 * 1024, EndAfterFatalReport, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (thread == nullptr) return;
+    SetThreadDescription(thread, L"libc fatal exit");
+    CloseHandle(thread);
+}
+
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     static std::atomic<DWORD> reportingThread{0};
     const auto unframedSite = RedZoneGate::FaultSite(info);
@@ -443,6 +469,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         if (firstReporter == currentThread) return EXCEPTION_CONTINUE_SEARCH;
         Sleep(INFINITE);
     }
+    ArmFatalExit(record->ExceptionCode);
     LibcRunEndFlush_nid_no_patch();
     const auto* context = info->ContextRecord;
     char line[MAX_PATH + 64];
@@ -559,6 +586,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     ReportAllThreads();
     LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
+    if (g_fatalReportWritten != nullptr) SetEvent(g_fatalReportWritten);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
