@@ -176,6 +176,24 @@ class PrecacheSelectionTest(unittest.TestCase):
                     self.assertIn('single safe cache stem', failed.stderr)
             self.assertFalse((Path(tmp) / 'new').exists())
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows junctions and batch files')
+    def test_inventory_passes_the_assets_path_as_given_on_windows(self):
+        import _winapi
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / 'real-assets'
+            real.mkdir()
+            (real / 'data.bin').write_bytes(b'data')
+            through = root / 'through'
+            _winapi.CreateJunction(str(real), str(through))
+            marker = root / 'ran.txt'
+            fake_binary = root / 'fake-precache.cmd'
+            fake_binary.write_text(f'@echo off\r\necho %~2>"{marker}"\r\nexit /b 99\r\n')
+            res = subprocess.run([sys.executable, str(PRECACHE), '--binary', str(fake_binary),
+                                  'inventory', 'through', str(root / 'out')], capture_output=True, text=True, cwd=root)
+            self.assertEqual(res.returncode, 99, res.stderr)
+            self.assertEqual(marker.read_text().strip(), os.path.abspath(through))
+
     @unittest.skipIf(os.name == 'nt', 'POSIX symlinks and shell scripts')
     def test_inventory_refuses_symlinked_assets_tree_and_suggests_real_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
