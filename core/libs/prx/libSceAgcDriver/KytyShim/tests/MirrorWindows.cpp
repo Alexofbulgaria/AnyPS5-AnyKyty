@@ -1062,7 +1062,7 @@ const char* CheckStarvation(GraphicContext& graphics, uint64_t address) {
 
 const char* CheckLargeRequest(GraphicContext& graphics) {
 	constexpr uint64_t GiB     = GuestMirror::GiB;
-	constexpr uint64_t Large   = GuestMirror::ChunkBytes;
+	constexpr uint64_t Large   = GuestMirror::AdmitBytes;
 	constexpr uint64_t Fixture = 962 * GiB;
 	struct Forget {
 		GraphicContext& graphics;
@@ -1225,8 +1225,8 @@ const char* CheckStarvationRecent(GraphicContext& graphics, uint64_t address) {
 
 const char* CheckCumulativeGrowth(GraphicContext& graphics) {
 	constexpr uint64_t GiB     = GuestMirror::GiB;
-	constexpr uint64_t Chunk   = GuestMirror::ChunkBytes;
-	constexpr uint64_t Step    = Chunk / 4;
+	constexpr uint64_t Admit   = GuestMirror::AdmitBytes;
+	constexpr uint64_t Step    = Admit / 4;
 	constexpr uint64_t Fixture = 962 * GiB;
 	struct Forget {
 		GraphicContext& graphics;
