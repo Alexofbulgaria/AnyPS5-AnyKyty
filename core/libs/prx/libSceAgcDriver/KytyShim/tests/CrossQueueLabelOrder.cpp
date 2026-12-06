@@ -603,6 +603,7 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 	constexpr uint32_t FillPattern = 0xaaaa5555u;
 	constexpr uint32_t OverwritePattern = 0xdeadbeefu;
 	constexpr uint32_t Value32 = 0x11223344u;
+	constexpr uint32_t Sentinel = 0x55667788u;
 	void* guest = nullptr;
 	Require(sceKernelMapFlexibleMemory(&guest, Mapped, CpuReadWrite, 0) == 0 && guest != nullptr,
 	        "could not map guest test memory");
@@ -612,10 +613,13 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 	const auto label64 = block + 8;
 	const auto label_overwritten = block + 32;
 	const auto label_adjacent = block + 64;
+	const auto label_sole = block + 0x4000;
+	*reinterpret_cast<uint32_t*>(label_overwritten) = Sentinel;
 	const char* failure = nullptr;
 
 	{
 		RenderContext renderer(graphics);
+		Require(renderer.MapMemory(raw, Mapped), "could not register guest test memory");
 		CommandProcessor producer(renderer, 0);
 		CommandProcessor consumer(renderer, 0x20);
 		producer.Reset();
@@ -637,6 +641,8 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 		TimelineGate gate(graphics.device);
 		(void)buffers.ObtainRange(block, 64, true, true);
 		buffers.FillBuffer(block, 64, FillPattern, false);
+		(void)buffers.ObtainRange(label_sole, sizeof(Value32), true, true);
+		buffers.FillBuffer(label_sole, sizeof(Value32), FillPattern, false);
 
 		const auto tick_before = scheduler.CurrentTick();
 		Require(buffers.IsRegionGpuModified(label_adjacent, sizeof(Value32)) &&
@@ -646,6 +652,8 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 		const auto pending_adjacent = scheduler.FindPendingLabel(label_adjacent, sizeof(Value32));
 		Require(scheduler.CurrentTick() == tick_before && pending_adjacent && pending_adjacent->gpu_ordered,
 		        "the adjacent label did not record a GPU-ordered write");
+		producer.ReleaseMem(1, 0, reinterpret_cast<void*>(label_sole), Value32, 0, false);
+		Require(scheduler.CurrentTick() == tick_before, "sole-page RELEASE_MEM drained the command buffer");
 		producer.ReleaseMem(1, 0, reinterpret_cast<void*>(label32), Value32, 0, false);
 		Require(scheduler.CurrentTick() == tick_before, "32-bit RELEASE_MEM drained the command buffer");
 		producer.ReleaseMem(2, 0, reinterpret_cast<void*>(label64), ReleaseValue, 0, false);
@@ -706,22 +714,42 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 		Require(got_tail == FillPattern, "GPU-ordered label overwrote adjacent GPU data");
 		Require(got_overwritten == OverwritePattern, "GPU buffer missed the intervening GPU write over label");
 		Require(got_adjacent == Value32, "GPU buffer missed the adjacent GPU-ordered label");
-		if (before != Pm4ProcessResult::Blocked) {
+		uint32_t backing32 = 0;
+		uint64_t backing64 = 0;
+		uint32_t backing_adjacent = 0;
+		uint32_t backing_sole = 0;
+		uint32_t backing_overwritten = 0;
+		if (!Libs::LibKernel::Memory::TryReadBacking(label32, &backing32, sizeof(backing32)) ||
+		    backing32 != Value32 || buffers.HasGpuDirtyBytes(label32, sizeof(Value32))) {
+			failure = "CompleteGpuLabel did not retire the 32-bit label to backing memory";
+		} else if (!Libs::LibKernel::Memory::TryReadBacking(label64, &backing64, sizeof(backing64)) ||
+		           backing64 != ReleaseValue || buffers.HasGpuDirtyBytes(label64, sizeof(ReleaseValue))) {
+			failure = "CompleteGpuLabel did not retire the 64-bit label to backing memory";
+		} else if (!Libs::LibKernel::Memory::TryReadBacking(label_adjacent, &backing_adjacent,
+		                                                    sizeof(backing_adjacent)) ||
+		           backing_adjacent != Value32 || buffers.HasGpuDirtyBytes(label_adjacent, sizeof(Value32))) {
+			failure = "CompleteGpuLabel did not retire the adjacent label to backing memory";
+		} else if (!Libs::LibKernel::Memory::TryReadBacking(label_sole, &backing_sole, sizeof(backing_sole)) ||
+		           backing_sole != Value32 || buffers.HasGpuDirtyBytes(label_sole, sizeof(Value32)) ||
+		           buffers.IsRegionGpuModified(label_sole, sizeof(Value32))) {
+			failure = "CompleteGpuLabel did not unmark a page whose only dirty range retired";
+		} else if (!buffers.HasGpuDirtyBytes(label_overwritten, sizeof(OverwritePattern)) ||
+		           !Libs::LibKernel::Memory::TryReadBacking(label_overwritten, &backing_overwritten,
+		                                                    sizeof(backing_overwritten)) ||
+		           backing_overwritten != Sentinel) {
+			failure = "CompleteGpuLabel retired a stale label after an overlapping GPU write";
+		} else if (before != Pm4ProcessResult::Blocked) {
 			failure = "WAIT_REG_MEM passed before the gated GPU-ordered label completed";
 		} else {
-			const auto compare_tick = scheduler.CurrentTick();
 			const auto after_first = consumer.Process(waiting, {});
-			if (after_first == Pm4ProcessResult::Blocked) {
-				WaitForTick(scheduler, compare_tick);
-				if (consumer.Process(waiting, {}) != Pm4ProcessResult::Complete) {
-					failure = "WAIT_REG_MEM stayed blocked after the GPU-ordered label compare completed";
-				}
-			} else if (after_first != Pm4ProcessResult::Complete) {
-				failure = "WAIT_REG_MEM failed unexpectedly after the GPU-ordered label completed";
+			if (after_first != Pm4ProcessResult::Complete) {
+				failure = "WAIT_REG_MEM did not complete directly from retired backing memory";
 			}
 		}
 		BufferCacheTestAccess::DiscardGpuWrites(buffers, block, 68);
+		BufferCacheTestAccess::DiscardGpuWrites(buffers, label_sole, sizeof(Value32));
 		scheduler.Finish();
+		renderer.UnmapMemory(raw, Mapped);
 	}
 
 	Require(sceKernelMunmap(raw, Mapped) == 0, "could not unmap the guest test memory");

@@ -212,8 +212,17 @@ public:
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
+	struct GpuLabelToken {
+		uint64_t address       = 0;
+		uint64_t size          = 0;
+		uint64_t seq           = 0;
+		uint64_t mapping_epoch = 0;
+		uint64_t bda_epoch     = 0;
+		uint64_t value         = 0;
+	};
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
-	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size);
+	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token = nullptr);
+	void               CompleteGpuLabel(const GpuLabelToken& token);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
 	}
@@ -293,7 +302,9 @@ public:
 	[[nodiscard]] uint64_t RegisterEpoch() const { return m_register_epoch; }
 	[[nodiscard]] bool HasKeptPages() const noexcept { return m_kept_pages; }
 	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_epochs.Generation(); }
-	[[nodiscard]] uint64_t DeviceAddressWriteEpoch() const noexcept { return m_device_address_epoch; }
+	[[nodiscard]] uint64_t DeviceAddressWriteEpoch() const noexcept {
+		return m_device_address_epoch.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] bool GpuUnwrittenSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
 		return m_gpu_write_epochs.UnwrittenSince(epoch, vaddr, size) || NeverGpuWritten(vaddr, size);
 	}
@@ -347,7 +358,7 @@ public:
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
 		if (tracking != BdaWriteTracking::ExplicitRanges) NoteHeapShaderWrites();
 		m_device_address_pending = true;
-		++m_device_address_epoch;
+		m_device_address_epoch.fetch_add(1, std::memory_order_release);
 	}
 
 private:
@@ -587,9 +598,17 @@ private:
 		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
+	struct PendingGpuLabel {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		uint64_t seq     = 0;
+	};
+	std::vector<PendingGpuLabel>                      m_pending_gpu_labels;
+	uint64_t                                          m_gpu_label_seq          = 0;
+	void InvalidatePendingGpuLabelsLocked(uint64_t vaddr, uint64_t size) noexcept;
 	uint64_t                                          m_next_readback_batch    = 0;
 	uint64_t                                          m_device_address_tick    = 0;
-	uint64_t                                          m_device_address_epoch   = 0;
+	std::atomic<uint64_t>                             m_device_address_epoch {0};
 	bool                                              m_device_address_pending = false;
 	struct ReadbackQueue {
 		vk::CommandPool         pool    = nullptr;
