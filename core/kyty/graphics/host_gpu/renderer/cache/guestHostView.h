@@ -92,6 +92,8 @@ public:
 	void NoteReach() noexcept { m_reached = true; }
 	void NoteStore(uint64_t tick) noexcept { m_store_tick = tick; }
 	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     HasHoles() const noexcept { return m_has_holes.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     HasRefreshableHoles() const noexcept { return m_has_refreshable_holes.load(std::memory_order_acquire); }
 	void NoteOrderedCopy(uint64_t bytes) noexcept { m_stats.ordered += bytes; }
 	HoleChecks TakeHoleChecks();
 
@@ -241,6 +243,8 @@ private:
 	uint64_t              m_retired_bytes = 0;
 	std::atomic<uint64_t> m_retiring {0};
 	std::map<uint64_t, Hole> m_holes;
+	std::atomic<bool>     m_has_holes {false};
+	std::atomic<bool>     m_has_refreshable_holes {false};
 	std::atomic<bool>     m_arrived {false};
 	std::atomic<bool>     m_closed {false};
 	uint64_t              m_refused       = 0;

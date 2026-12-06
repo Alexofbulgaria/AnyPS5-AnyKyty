@@ -527,6 +527,10 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_mirror_gaps_follow_imports_checked PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_MIRROR_CHECK=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: gaps follow imports ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_guest_host_refreshable_holes COMMAND kyty_shim_mirror_windows_tests refreshable-holes)
+    set_tests_properties(kyty_shim_guest_host_refreshable_holes PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: refreshable holes ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapFill.cpp)
     add_test_executable(kyty_shim_image_heap_fill_tests ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapFillMain.cpp)
     configure_host_test_executable(kyty_shim_image_heap_fill_tests)
