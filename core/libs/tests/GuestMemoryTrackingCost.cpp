@@ -1,4 +1,5 @@
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <windows.h>
@@ -248,30 +249,58 @@ void Faults(std::uintptr_t base, const char* name, bool first) {
     meter.Print(name);
 }
 
-void HostWrites(std::uintptr_t base, const char* name, bool watched) {
+enum class HostWriteCall { Bare, BeginEnd, OpenClose, CopyOut };
+
+void HostWriteOnce(void* target, const std::uint8_t* source, HostWriteCall call) {
+    if (call == HostWriteCall::Bare) {
+        std::memcpy(target, source, HostWriteBytes);
+        return;
+    }
+    if (call == HostWriteCall::CopyOut) {
+        Require(GuestCopyOut_nid_no_patch(target, source, HostWriteBytes), "copy out to guest memory");
+        return;
+    }
+    if (call == HostWriteCall::OpenClose) {
+        const GuestArena::HostWrite write(target, HostWriteBytes);
+        Require(write.Open(), "open a host write");
+        std::memcpy(target, source, HostWriteBytes);
+        return;
+    }
+    Require(GuestArena::GuestArenaBeginHostWrite_nid_postfix(target, HostWriteBytes), "begin a host write");
+    std::memcpy(target, source, HostWriteBytes);
+    GuestArena::GuestArenaEndHostWrite_nid_postfix(target, HostWriteBytes);
+}
+
+void HostWrites(std::uintptr_t base, const char* name, bool watched, HostWriteCall call = HostWriteCall::BeginEnd) {
     if (!Selected(name)) return;
     GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&PrepareWrite);
     const auto order = ShuffledPages(TrackedPages);
     std::vector<std::uint8_t> source(HostWriteBytes, 0x5a);
     Meter meter;
+    std::uint64_t unlocked = 0;
     for (long round = 0; round < 2 * g_scale; ++round) {
         ResetWatch();
         if (watched) Arm(base, TrackedBytes);
         else Arm(base, HostPage);
+        GuestArena::MappingLockCounts before;
+        GuestArena::GuestArenaMappingLockCounts_nid_no_patch(&before);
         meter.Start();
         for (const auto page : order) {
             auto* target = reinterpret_cast<void*>(base + page * HostPage + HostPage - HostWriteBytes);
             if (!watched && page == 0) target = reinterpret_cast<void*>(base + TrackedBytes - HostWriteBytes);
-            Require(GuestArena::GuestArenaBeginHostWrite_nid_postfix(target, HostWriteBytes), "begin a host write");
-            std::memcpy(target, source.data(), HostWriteBytes);
-            GuestArena::GuestArenaEndHostWrite_nid_postfix(target, HostWriteBytes);
+            HostWriteOnce(target, source.data(), call);
         }
         meter.Stop(TrackedPages);
+        GuestArena::MappingLockCounts after;
+        GuestArena::GuestArenaMappingLockCounts_nid_no_patch(&after);
+        unlocked += after.unlockedHostWrites - before.unlockedHostWrites;
         Require(g_watch.opened == (watched ? TrackedPages : 0), "prepare exactly the watched host writes");
-        Disarm(base, TrackedBytes);
+        Disarm(base, watched ? TrackedBytes : HostPage);
     }
     GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(nullptr);
-    meter.Print(name);
+    char extra[48];
+    std::snprintf(extra, sizeof(extra), " unlocked_pct=%.1f", 100.0 * static_cast<double>(unlocked) / static_cast<double>(2 * g_scale * TrackedPages));
+    meter.Print(name, extra);
 }
 
 double ResidentPercent(void* address, std::size_t bytes) {
@@ -364,7 +393,10 @@ int main(int argc, char** argv) {
     ArmRuns(base);
     Faults(base, "watch.fault_first", true);
     Faults(base, "watch.fault_chain", false);
+    HostWrites(base, "hostwrite.bare", false, HostWriteCall::Bare);
     HostWrites(base, "hostwrite.clean", false);
+    HostWrites(base, "hostwrite.open_clean", false, HostWriteCall::OpenClose);
+    HostWrites(base, "hostwrite.copy_out_clean", false, HostWriteCall::CopyOut);
     HostWrites(base, "hostwrite.watched", true);
     Unmap(tracked, TrackedBytes);
 
