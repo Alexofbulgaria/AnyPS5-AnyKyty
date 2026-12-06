@@ -142,9 +142,8 @@ int SignedOutRequest(int reqId) {
 }
 
 int SignedOutLookedUpRequest(int reqId) {
-    if (reqId <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    std::lock_guard lock(requestMutex);
-    return liveRequests.count(reqId) ? SCE_NP_ERROR_SIGNED_OUT : SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    if (reqId < 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutRequest(reqId);
 }
 
 constexpr std::uint64_t NP_PREMIUM_PARAMETER_SIZE = 0x38;
@@ -168,6 +167,7 @@ int ReadPremiumParameter(const void* param, NpPremiumParameterFields& fields) {
     if (!CopyGuestIn(&fields.size, param, sizeof(fields.size))) return SCE_NP_ERROR_INVALID_ARGUMENT;
     if (fields.size != NP_PREMIUM_PARAMETER_SIZE) return SCE_NP_ERROR_INVALID_SIZE;
     if (!CopyGuestIn(&fields, param, sizeof(fields))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    if (fields.size != NP_PREMIUM_PARAMETER_SIZE) return SCE_NP_ERROR_INVALID_SIZE;
     if (fields.userId == USER_SERVICE_USER_ID_INVALID || fields.features != NP_PREMIUM_FEATURE_REALTIME_MULTIPLAY) {
         return SCE_NP_ERROR_INVALID_ARGUMENT;
     }
@@ -196,8 +196,10 @@ bool ReadsAsNpTitleId(const NpTitleId* titleId, bool& wellFormed) {
     constexpr std::size_t NpTitleIdLength = 12;
     constexpr std::size_t NpTitleIdSeparator = 9;
     char text[NpTitleIdLength + 1]{};
+    const auto address = reinterpret_cast<std::uintptr_t>(titleId);
+    if (address > UINTPTR_MAX - (sizeof(text) - 1)) return false;
     for (std::size_t index = 0; index < sizeof(text); ++index) {
-        if (!CopyGuestIn(&text[index], reinterpret_cast<const char*>(titleId) + index, sizeof(char))) return false;
+        if (!CopyGuestIn(&text[index], reinterpret_cast<const void*>(address + index), sizeof(char))) return false;
         if (text[index] != 0) continue;
         wellFormed = index == NpTitleIdLength && text[NpTitleIdSeparator] == '_';
         return true;
