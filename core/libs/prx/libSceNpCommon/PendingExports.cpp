@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include <limits>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceRegMgr/include/Api.hpp"
@@ -21,8 +22,8 @@ constexpr std::int64_t DateSetAutoOption = 0x05050000;
 constexpr std::int64_t ShareTitleCheckOption = 0x37810000;
 constexpr std::int32_t FakeRateLimitDefault = 100;
 
-std::atomic<bool> gSandboxModeKnown{false};
-std::atomic<std::int32_t> gSandboxMode{0};
+constexpr std::int64_t SandboxModeUnknown = std::int64_t{std::numeric_limits<std::int32_t>::min()} - 1;
+std::atomic<std::int64_t> gSandboxMode{SandboxModeUnknown};
 
 int NonSysFlag(std::int64_t key) {
     std::int32_t value = 0;
@@ -39,13 +40,12 @@ int APS5_VABI sceNpGetSandboxMode() {
 }
 
 int APS5_VABI sceNpUtilGetSandboxMode() {
-    if (!gSandboxModeKnown.load()) {
-        std::int32_t value = 0;
-        if (sceRegMgrNonSysGetInt(SandboxModeKey, 0, &value) < 0) return 0;
-        gSandboxMode.store(value);
-        gSandboxModeKnown.store(true);
-    }
-    return gSandboxMode.load();
+    auto cached = gSandboxMode.load(std::memory_order_relaxed);
+    if (cached != SandboxModeUnknown) return static_cast<std::int32_t>(cached);
+    std::int32_t value = 0;
+    if (sceRegMgrNonSysGetInt(SandboxModeKey, 0, &value) < 0) return 0;
+    if (gSandboxMode.compare_exchange_strong(cached, value, std::memory_order_relaxed)) return value;
+    return static_cast<std::int32_t>(cached);
 }
 
 int APS5_VABI sceNpCloseSema(void) {
