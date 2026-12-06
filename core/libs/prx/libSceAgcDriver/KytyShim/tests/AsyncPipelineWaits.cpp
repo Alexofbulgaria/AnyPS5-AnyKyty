@@ -2244,12 +2244,12 @@ extern "C" int RunKytyAsyncPipelineSigtermTest() {
 #endif
 }
 
-static int RunAsyncPipelineWaits(bool graphics_unlock_only) {
+extern "C" int RunKytyAsyncPipelineWaitsTest() {
 	try {
 		const Common::SoftExitScope soft_exit;
 		Common::InitializeThreads();
 		KytyShim::StartRuntime();
-		if (!graphics_unlock_only) BoundedRendererShutdown();
+		BoundedRendererShutdown();
 		if (g_failures != 0) return 1;
 		{
 			Device      device;
@@ -2261,11 +2261,7 @@ static int RunAsyncPipelineWaits(bool graphics_unlock_only) {
 				             error.c_str());
 				return required ? 1 : 77;
 			}
-			if (graphics_unlock_only) {
-				GenericGraphicsUnlocksProgramLock(device.graphics);
-			} else if (Run(device.graphics) != 0) {
-				return 1;
-			}
+			if (Run(device.graphics) != 0) return 1;
 		}
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", Name);
@@ -2276,10 +2272,25 @@ static int RunAsyncPipelineWaits(bool graphics_unlock_only) {
 	}
 }
 
-extern "C" int RunKytyAsyncPipelineWaitsTest() {
-	return RunAsyncPipelineWaits(false);
-}
-
 extern "C" int RunKytyGenericGraphicsUnlockTest() {
-	return RunAsyncPipelineWaits(true);
+	constexpr const char* name = "kyty_shim_generic_graphics_unlock";
+	try {
+		const Common::SoftExitScope soft_exit;
+		Common::InitializeThreads();
+		KytyShim::StartRuntime();
+		KytyShimTests::TestVulkanDevice gpu;
+		if (const auto* unavailable = gpu.Initialize()) {
+			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
+			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n",
+			             name, required ? "FAILED" : "skipped", unavailable);
+			return required ? 1 : 77;
+		}
+		GenericGraphicsUnlocksProgramLock(gpu.graphics);
+		if (g_failures != 0) return 1;
+		std::printf("%s: ok\n", name);
+		return 0;
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "FAILED: %s: %s\n", name, error.what());
+		return 1;
+	}
 }

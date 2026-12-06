@@ -675,7 +675,7 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME kyty_shim_generic_graphics_unlock COMMAND kyty_shim_async_pipeline_waits_tests graphics-unlock)
     set_tests_properties(kyty_shim_generic_graphics_unlock PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_ASYNC_PIPELINES=1;KYTY_STARTUP_WAIT_SECONDS=0"
-            PASS_REGULAR_EXPRESSION "kyty_shim_async_pipeline_waits: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+            PASS_REGULAR_EXPRESSION "kyty_shim_generic_graphics_unlock: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFile.cpp)
     add_test_executable(kyty_shim_driver_cache_file_tests ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFileMain.cpp)
     configure_host_test_executable(kyty_shim_driver_cache_file_tests)
