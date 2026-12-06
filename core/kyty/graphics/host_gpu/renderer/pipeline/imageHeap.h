@@ -190,19 +190,31 @@ private:
 		ImageId    sole_image;
 	};
 
+	static constexpr size_t MaxStampAliases = 8;
+
+	struct DccStampAlias {
+		ImageId  id;
+		uint64_t serial  = 0;
+		uint64_t content = 0;
+		uint64_t uploads = 0;
+	};
+
 	struct DccStamp {
-		ImageId  image;
-		uint64_t content   = 0;
-		uint64_t uploads   = 0;
-		uint64_t gpu       = 0;
-		uint64_t clears    = 0;
-		uint64_t metas     = 0;
-		uint64_t hot       = 0;
-		uint64_t cpu       = 0;
-		uint64_t gc        = 0;
-		uint32_t frame     = 0;
-		bool     hot_pages = false;
-		bool     valid     = false;
+		ImageId                                    image;
+		uint64_t                                   content   = 0;
+		uint64_t                                   uploads   = 0;
+		uint64_t                                   gpu       = 0;
+		uint64_t                                   clears    = 0;
+		uint64_t                                   metas     = 0;
+		uint64_t                                   hot       = 0;
+		uint64_t                                   cpu       = 0;
+		uint64_t                                   gc        = 0;
+		uint32_t                                   frame     = 0;
+		std::array<DccStampAlias, MaxStampAliases> aliases {};
+		uint8_t                                    alias_count = 0;
+		bool                                       aliased     = false;
+		bool                                       hot_pages   = false;
+		bool                                       valid       = false;
 	};
 
 	struct DccEntry {
@@ -562,6 +574,8 @@ private:
 	std::vector<DccEntry>                                               m_dcc_watched;
 	EpochChanges                                                        m_dcc_clear_changes;
 	EpochChanges                                                        m_dcc_meta_changes;
+	std::vector<GuestRange>                                             m_dcc_dirty_ranges;
+	std::vector<size_t>                                                 m_dcc_dirty_indices;
 	std::vector<ListCopy>                                               m_list_copies;
 	std::vector<Unviewable>                                             m_unseen;
 	std::unordered_map<uint32_t, uint32_t>                              m_unseen_profiles;
