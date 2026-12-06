@@ -413,6 +413,14 @@ bool _canDirectRead(std::uint64_t destination, std::uint64_t size) {
     return true;
 }
 
+DWORD _injectedDirectReadError() {
+    static const DWORD error = [] {
+        const char* value = std::getenv("APS5_APR_DIRECT_READ_ERROR");
+        return value == nullptr ? DWORD{0} : static_cast<DWORD>(std::strtoul(value, nullptr, 10));
+    }();
+    return error;
+}
+
 bool _isWindowsHandleLive(HANDLE handle) {
     FILE_STANDARD_INFO info{};
     return GetFileInformationByHandleEx(handle, FileStandardInfo, &info, sizeof(info)) != 0 && !info.DeletePending && info.NumberOfLinks != 0;
@@ -788,13 +796,13 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             slot.pending = true;
             return false;
         }
-        if (err == ERROR_NOACCESS && slot.direct) {
-            slot.direct = false;
-            return true;
-        }
         if (err == ERROR_HANDLE_EOF) {
             finishSlot(slot, _finishShortWindowsRead(slot));
             return false;
+        }
+        if (slot.direct) {
+            slot.direct = false;
+            return true;
         }
         finishSlot(slot, _failedRead(slot.command.fileId, SCE_KERNEL_ERROR_EIO, "the host read failed"));
         return false;
@@ -824,6 +832,10 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             slot.overlapped.hEvent = ev;
 
             DWORD transferred = 0;
+            if (slot.direct && _injectedDirectReadError() != 0) {
+                if (!handleChunkOutcome(slot, FALSE, 0, _injectedDirectReadError())) return;
+                continue;
+            }
             BOOL ok = ReadFile(slot.fileHandle, readBuffer, toRead, &transferred, &slot.overlapped);
             DWORD err = ok ? ERROR_SUCCESS : GetLastError();
             if (ok && !GetOverlappedResult(slot.fileHandle, &slot.overlapped, &transferred, FALSE)) {

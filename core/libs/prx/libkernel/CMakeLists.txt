@@ -205,6 +205,15 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         endif()
     endforeach()
+    if(WIN32)
+        set(aprReadRun ${CMAKE_CURRENT_BINARY_DIR}/apr_read_direct_error)
+        file(MAKE_DIRECTORY ${aprReadRun})
+        add_test(NAME guest_apr_read_direct_error COMMAND guest_apr_read_tests direct
+            WORKING_DIRECTORY ${aprReadRun})
+        set_tests_properties(guest_apr_read_direct_error PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_APR_DIRECT_READ_ERROR=1784"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_apr_archive_tests ${LIBS_INCLUDE_DIR}/tests/GuestAprArchive.cpp)
     target_include_directories(guest_apr_archive_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_apr_archive_tests PRIVATE libkernel libc zarchive)
