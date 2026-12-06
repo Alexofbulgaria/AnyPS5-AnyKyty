@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 
@@ -55,6 +56,19 @@ class PrecacheSelectionTest(unittest.TestCase):
             ])
             reader = runpy.run_path(str(PRECACHE))['read_recipes']
             self.assertEqual(len(reader(output, None)[compute_hash]), 2)
+
+    def test_translations_wait_for_the_admission_reserve(self):
+        script = runpy.run_path(str(PRECACHE))
+        reserve = script['memory_reserve']
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop('KYTY_ADMISSION_RESERVE_MB', None)
+            self.assertEqual([reserve(total) for total in (8, 16, 32, 64, 128)], [4, 4, 6.4, 12, 12])
+            for setting, expected in (('2048', 2), ('512', 0.5), ('0', 4), ('-1', 4), ('2g', 4), ('', 4)):
+                os.environ['KYTY_ADMISSION_RESERVE_MB'] = setting
+                self.assertEqual(reserve(16), expected, setting)
+        total, available = script['windows_memory' if os.name == 'nt' else 'linux_memory']()
+        self.assertGreater(total, 0)
+        self.assertGreaterEqual(total, available)
 
     def test_generic_draws_preserve_render_signatures(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -175,6 +189,24 @@ class PrecacheSelectionTest(unittest.TestCase):
                     self.assertEqual(failed.returncode, 2)
                     self.assertIn('single safe cache stem', failed.stderr)
             self.assertFalse((Path(tmp) / 'new').exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows junctions and batch files')
+    def test_inventory_passes_the_assets_path_as_given_on_windows(self):
+        import _winapi
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / 'real-assets'
+            real.mkdir()
+            (real / 'data.bin').write_bytes(b'data')
+            through = root / 'through'
+            _winapi.CreateJunction(str(real), str(through))
+            marker = root / 'ran.txt'
+            fake_binary = root / 'fake-precache.cmd'
+            fake_binary.write_text(f'@echo off\r\necho %~2>"{marker}"\r\nexit /b 99\r\n')
+            res = subprocess.run([sys.executable, str(PRECACHE), '--binary', str(fake_binary),
+                                  'inventory', 'through', str(root / 'out')], capture_output=True, text=True, cwd=root)
+            self.assertEqual(res.returncode, 99, res.stderr)
+            self.assertEqual(marker.read_text().strip(), os.path.abspath(through))
 
     @unittest.skipIf(os.name == 'nt', 'POSIX symlinks and shell scripts')
     def test_inventory_refuses_symlinked_assets_tree_and_suggests_real_folder(self):

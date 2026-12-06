@@ -4,6 +4,7 @@ import ctypes
 import ctypes.util
 import io
 import os
+import shlex
 import struct
 import sys
 import tempfile
@@ -12,8 +13,7 @@ import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "precache"))
 
-if os.name != "nt":
-    import cache_store
+import cache_store
 
 STEM = "TITLE0001_01.00"
 TITLE = "TITLE0001"
@@ -51,13 +51,20 @@ def module(identity, code):
     return f"M {identity:012x} cs code={code:016x}"
 
 
+def compute_key(value):
+    return struct.pack("<I", 32) + bytes([value]) * 32
+
+
+def compute_index(entries, magic=b"KYTYCB2\0"):
+    header = magic + compute_key(1) + compute_key(2) + struct.pack("<I", len(entries))
+    return header + b"".join(compute_key(3) + struct.pack("<IQ", size, checksum) for size, checksum in entries)
+
+
 def pipeline(*identities):
     return "P " + " ".join(f"{name}={identity:012x}" for name, identity in zip("vhdp", identities))
 
 
 def libraries_available():
-    if os.name == "nt":
-        return False
     try:
         cache_store.xxh3()
         cache_store.zstd_decompress()
@@ -66,7 +73,27 @@ def libraries_available():
     return True
 
 
+def symlinks_allowed():
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            os.symlink(folder, os.path.join(folder, "link"))
+        except OSError:
+            return False
+    return True
+
+
+def folder_link(target, link):
+    if os.name == "nt":
+        cache_store._winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target)
+
+
 def compress(raw):
+    if os.name == "nt":
+        with contextlib.suppress(ImportError):
+            from compression import zstd
+            return zstd.compress(raw, 1)
     lib = ctypes.CDLL(ctypes.util.find_library("zstd") or "libzstd.so.1")
     lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
     lib.ZSTD_compressBound.restype = ctypes.c_size_t
@@ -99,7 +126,6 @@ def shader_store(path, stamp, records):
             out.write(frame(raw))
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
 class StampTest(unittest.TestCase):
     def test_reads_the_generated_header(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -129,7 +155,6 @@ class StampTest(unittest.TestCase):
                              os.path.join(os.path.abspath(folder), "by-stamp", STAMP, "rt-emulated"))
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
 class SharedStoreTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -243,7 +268,6 @@ class SharedStoreTest(unittest.TestCase):
         self.assertIn("incompatible tessellation", code)
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
 class StampStoreTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -278,12 +302,33 @@ class StampStoreTest(unittest.TestCase):
         code, out, _ = run("--root", self.root, "prepare", session, "--stamp", STAMP)
         self.assertEqual(code, 0, out)
         self.assertTrue((session / (STEM + ".code")).is_file())
-        self.assertTrue((session / (STEM + ".shared.kpm")).is_symlink())
+        shared = session / (STEM + ".shared.kpm")
+        self.assertEqual(cache_store.is_link(shared), symlinks_allowed())
+        self.assertEqual(shared.read_bytes(), (self.root / "shared" / (STEM + ".shared.kpm")).read_bytes())
+        self.assertTrue(cache_store.is_link(session / (STEM + ".compute-v1")))
         self.assertTrue((session / (TITLE + ".bin")).is_file())
         self.assertTrue((session / (TITLE + ".shaders")).is_file())
         self.assertEqual((session / ".rt-profile").read_text().strip(), "default")
         self.assertEqual(os.path.realpath(session / (STEM + ".compute-v1")), os.path.realpath(self.root / "compute-binaries"))
         self.assertIn("precooked", out)
+
+    def test_prepare_copies_the_shared_manifest_where_links_are_not_allowed(self):
+        session = Path(self.folder.name) / "fresh" / "_PipelineCache"
+        symlink = os.symlink
+
+        def folder_links_only(source, link, *args, **kwargs):
+            if os.path.isfile(source):
+                raise PermissionError("no file links here")
+            return symlink(source, link, *args, **kwargs)
+
+        with unittest.mock.patch.object(cache_store.os, "symlink", side_effect=folder_links_only):
+            code, out, _ = run("--root", self.root, "prepare", session, "--stamp", STAMP)
+        self.assertEqual(code, 0, out)
+        self.assertIn("shared manifest copied", out)
+        shared = session / (STEM + ".shared.kpm")
+        self.assertFalse(cache_store.is_link(shared))
+        self.assertEqual(shared.read_bytes(), (self.root / "shared" / (STEM + ".shared.kpm")).read_bytes())
+        self.assertFalse(any(name.startswith(".kpm-") for name in os.listdir(session)))
 
     def test_prepare_says_so_when_nothing_is_precooked_for_the_stamp(self):
         session = Path(self.folder.name) / "fresh" / "_PipelineCache"
@@ -308,7 +353,7 @@ class StampStoreTest(unittest.TestCase):
         target = Path(self.folder.name) / "elsewhere"
         target.mkdir()
         link = Path(self.folder.name) / "link"
-        link.symlink_to(target)
+        folder_link(target, link)
         code, _, _ = run("--root", self.root, "prepare", link, "--stamp", STAMP)
         self.assertIn("is a link", code)
 
@@ -378,7 +423,7 @@ class StampStoreTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("1 compute binaries imported", out)
         self.assertEqual((self.root / "compute-binaries" / name).read_bytes(), b"binary")
-        self.assertTrue((self.cache / (STEM + ".compute-v1")).is_symlink())
+        self.assertTrue(cache_store.is_link(self.cache / (STEM + ".compute-v1")))
         self.assertTrue((self.root / "by-stamp" / STAMP / (TITLE + ".bin")).is_file())
 
     def test_import_stamp_notes_already_linked_compute_binaries(self):
@@ -392,6 +437,17 @@ class StampStoreTest(unittest.TestCase):
         self.assertIn("already linked", out)
         self.assertNotIn("0 compute binaries imported", out)
         self.assertEqual((self.root / "compute-binaries" / name).read_bytes(), b"binary")
+
+    def test_import_stamp_moves_shared_records_too(self):
+        binaries = self.cache / (STEM + ".compute-v1")
+        binaries.mkdir()
+        record = "0123456789abcdef-000000000000000a.rec"
+        (binaries / record).write_bytes(b"record")
+        self.write_bin(self.cache, 64)
+        code, out, _ = run("--root", self.root, "import-stamp", self.cache, "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("1 compute binaries imported", out)
+        self.assertEqual((self.root / "compute-binaries" / record).read_bytes(), b"record")
 
     def test_prepare_also_copies_a_store_written_for_another_device(self):
         by_stamp = self.root / "by-stamp" / STAMP
@@ -417,10 +473,9 @@ class StampStoreTest(unittest.TestCase):
         code, out, _ = run("--root", self.root, "status")
         self.assertEqual(code, 0)
         self.assertIn("shared: 1 shaders, 1 modules, 0 pipelines", out)
-        self.assertIn("by-stamp/" + STAMP, out)
+        self.assertIn(os.path.join("by-stamp", STAMP), out)
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
 class BinaryIndexTest(unittest.TestCase):
     DEVICE = "00000000000000d1"
 
@@ -464,6 +519,21 @@ class BinaryIndexTest(unittest.TestCase):
         remaining = {path.name for path in (self.root / "compute-binaries").iterdir()}
         self.assertEqual(remaining, {self.kept, self.foreign})
 
+    def test_gc_removes_the_records_only_unreferenced_binaries_used(self):
+        folder = self.root / "compute-binaries"
+        shared, own, orphan = (f"{self.DEVICE}-{value:016x}.rec" for value in (0xA, 0xB, 0xC))
+        foreign = "00000000000000d2-000000000000000d.rec"
+        (folder / self.kept).write_bytes(compute_index([(4, 0xA)]))
+        (folder / self.stale).write_bytes(compute_index([(4, 0xA), (4, 0xB)]))
+        for name in (shared, own, orphan, foreign):
+            (folder / name).write_bytes(b"blob")
+        self.assertEqual(self.index()[0], 0)
+        code, out, _ = run("--root", self.root, "gc", "--stamp", STAMP)
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 shared records kept", out)
+        self.assertIn("3 removed", out)
+        self.assertEqual({path.name for path in folder.iterdir()}, {self.kept, self.foreign, shared, foreign})
+
     def test_gc_without_an_index_removes_nothing(self):
         code, _, _ = run("--root", self.root, "gc", "--stamp", STAMP)
         self.assertIn("no binary removed", code)
@@ -491,7 +561,6 @@ class BinaryIndexTest(unittest.TestCase):
         self.assertIn("invalid or stale", code)
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
 @unittest.skipUnless(libraries_available(), "libzstd and libxxhash are needed")
 class DropTest(unittest.TestCase):
     def setUp(self):
@@ -556,7 +625,6 @@ class DropTest(unittest.TestCase):
         self.assertEqual(len(self.records(self.store)[1]), 4)
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
 class SeedTest(unittest.TestCase):
     BINARY = "00000000000000d1-0000000000000001.bin"
     CACHE = Path("GLCache") / "a" / "b" / "TITLE00010.bin"
@@ -588,6 +656,15 @@ class SeedTest(unittest.TestCase):
         self.assertEqual(cache.read_bytes(), b"driver cache")
         self.assertNotEqual(os.stat(cache).st_ino, os.stat(self.source / "nvcache" / self.CACHE).st_ino)
 
+    def test_seed_links_the_shared_records_too(self):
+        record = "00000000000000d1-000000000000000a.rec"
+        (self.source / "compute-binaries" / record).write_bytes(b"record")
+        code, out, _ = self.seed()
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 binaries linked", out)
+        self.assertEqual(os.stat(self.source / "compute-binaries" / record).st_ino,
+                         os.stat(self.root / "compute-binaries" / record).st_ino)
+
     def test_a_second_seed_changes_nothing(self):
         self.seed()
         code, out, _ = self.seed()
@@ -618,6 +695,14 @@ class SeedTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual((self.root / "nvcache" / self.CACHE).read_bytes(), b"driver cache")
 
+    def test_seed_waits_for_no_gc(self):
+        (self.root / "shared").mkdir(parents=True)
+        with cache_store.file_lock(self.root / "shared" / ".compute-binary-gc.lock"):
+            code, _, _ = self.seed()
+        self.assertIn("a gc holds the binary lock", code)
+        self.assertFalse((self.root / "compute-binaries").exists())
+        self.assertEqual(self.seed()[0], 0)
+
     def test_seed_refuses_its_own_store(self):
         code, _, _ = run("--root", self.source, "seed", "--from", self.source)
         self.assertIn("the source is this store", code)
@@ -629,7 +714,50 @@ class SeedTest(unittest.TestCase):
         self.assertIn("no compute-binaries and no nvcache", code)
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+@unittest.skipUnless(libraries_available(), "libzstd and libxxhash are needed")
+class ShareBinariesTest(unittest.TestCase):
+    DEVICE = "00000000000000d1"
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name) / "store"
+        self.binaries = self.root / "compute-binaries"
+        self.binaries.mkdir(parents=True)
+        self.digest = cache_store.xxh3()
+
+    def inline(self, name, blobs, checksums=None):
+        sums = checksums or [self.digest(blob, len(blob)) for blob in blobs]
+        entries = [(len(blob), value) for blob, value in zip(blobs, sums)]
+        (self.binaries / name).write_bytes(compute_index(entries, b"KYTYCB1\0") + b"".join(blobs))
+        return entries
+
+    def test_share_moves_each_record_out_once(self):
+        dictionary, first, second = b"dictionary" * 64, b"first pipeline", b"second pipeline"
+        names = [f"{self.DEVICE}-{key:016x}.bin" for key in (1, 2)]
+        entries = [self.inline(names[0], [first, dictionary]), self.inline(names[1], [second, dictionary])]
+        code, out, _ = run("--root", self.root, "share-binaries")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 binaries now share their records, 0 left as they were", out)
+        for name, table in zip(names, entries):
+            self.assertEqual((self.binaries / name).read_bytes(), compute_index(table))
+        records = {path.name: path.read_bytes() for path in self.binaries.glob("*.rec")}
+        self.assertEqual(records, {f"{self.DEVICE}-{self.digest(blob, len(blob)):016x}.rec": blob
+                                   for blob in (dictionary, first, second)})
+
+    def test_share_leaves_a_damaged_or_shared_binary_alone(self):
+        damaged = f"{self.DEVICE}-{1:016x}.bin"
+        self.inline(damaged, [b"payload"], [1234])
+        before = (self.binaries / damaged).read_bytes()
+        shared = f"{self.DEVICE}-{2:016x}.bin"
+        (self.binaries / shared).write_bytes(compute_index([(4, 0xA)]))
+        code, out, _ = run("--root", self.root, "share-binaries")
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 binaries now share their records, 2 left as they were", out)
+        self.assertEqual((self.binaries / damaged).read_bytes(), before)
+        self.assertEqual(list(self.binaries.glob("*.rec")), [])
+
+
 class DriverCacheEnvTest(unittest.TestCase):
     def test_exports_a_stable_key_and_drops_display(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -639,7 +767,8 @@ class DriverCacheEnvTest(unittest.TestCase):
         self.assertEqual(lines[0], "unset DISPLAY XAUTHORITY")
         self.assertIn("export __GL_SHADER_DISK_CACHE_APP_NAME=anyapp", lines)
         self.assertIn(f"export __GL_SHADER_DISK_CACHE_SIZE={2 * 1024 ** 3}", lines)
-        self.assertTrue(any(line.startswith("export __GL_SHADER_DISK_CACHE_PATH=") and line.endswith("nvcache") for line in lines))
+        self.assertTrue(any(line.startswith("export __GL_SHADER_DISK_CACHE_PATH=") and shlex.split(line)[1].endswith("nvcache")
+                            for line in lines))
 
     def test_quotes_a_root_with_spaces(self):
         with tempfile.TemporaryDirectory() as folder:

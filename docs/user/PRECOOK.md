@@ -110,7 +110,7 @@ python3 $ANYKYTY/tools/precache/precache --binary $BUILD/precache-tool/kyty_prec
 ```
 
 - Point `ASSETS` at the title's **real** data folder, not a tree of symbolic links such as `$GAME/app0` when `app0` links into the dump: `inventory` does not follow links inside the assets tree and refuses a folder that contains them.
-- `--auto-bindings` takes the relinked executable of the title and recovers the shader headers that are not stored next to their code.
+- `--auto-bindings` takes the relinked executable of the title and recovers the shader headers that are not stored next to their code. It reads ELF relocations, so on Windows, where the converted executable is a PE `game.exe`, give it the eboot ELF that `tools/unwrap_self.py` wrote instead.
 - `--graphics-bundle` takes the title's `SGD5` effect bundle: a loose shader bundle file or shader archive inside `$ASSETS` holding 4096-byte-aligned `SGD5` shader/effect records (`sgaProg`). It lets the graphics stage libraries be prepared too. Leave it out for a title that ships no `SGD5` bundle: its graphics stages are then built in game when first drawn.
 - The output folder must not exist. A scan reads the whole data folder, so give it a fast disk (4 minutes on a fast SSD for a large title, up to a quarter of an hour on slower storage).
 
@@ -123,7 +123,7 @@ python3 $ANYKYTY/tools/precache/precache --binary $BUILD/precache-tool/kyty_prec
   prepare $STORE/inventory/shaders.code $STORE/inventory/compute-recipes.txt
 ```
 
-It prints the folder it made, `compute-<random>`, next to the tool. Its `_PipelineCache` holds `shaders.compute.kpm`. A few modules can end without SPIR-V (recipe status `66` on the summary line), and a program that calls functions cannot always be translated off line (status `65`, see [Troubleshooting](#troubleshooting)). When any recipe ends with status `66` or another failure, `prepare` exits with code **1** even though it still wrote every module that translated into `shaders.compute.kpm`. Check the summary line and verify that `compute-<random>/_PipelineCache/shaders.compute.kpm` exists and lists the translated modules: if only a few recipes were skipped, continue to step 3c and step 4 (those skipped shaders build in game when used; `compute-<random>/results.tsv` and `<hash>-<index>/translate.log` name them). Stop only if `0 modules` were written or `shaders.compute.kpm` is missing.
+It starts a translation only while the free memory is above the reserve `kyty_precache` keeps for itself: a fifth of the RAM, between 4 and 12 GiB, or `KYTY_ADMISSION_RESERVE_MB` when set (for example `KYTY_ADMISSION_RESERVE_MB=2048` on a 16 GiB machine that runs other work). It prints the folder it made, `compute-<random>`, next to the tool. Its `_PipelineCache` holds `shaders.compute.kpm`. A few modules can end without SPIR-V (recipe status `66` on the summary line), and a program that calls functions cannot always be translated off line (status `65`, see [Troubleshooting](#troubleshooting)). When any recipe ends with status `66` or another failure, `prepare` exits with code **1** even though it still wrote every module that translated into `shaders.compute.kpm`. Check the summary line and verify that `compute-<random>/_PipelineCache/shaders.compute.kpm` exists and lists the translated modules: if only a few recipes were skipped, continue to step 3c and step 4 (those skipped shaders build in game when used; `compute-<random>/results.tsv` and `<hash>-<index>/translate.log` name them). Stop only if `0 modules` were written or `shaders.compute.kpm` is missing.
 
 **3c. Prepare the graphics stages**, if you scanned with a bundle:
 
@@ -207,7 +207,7 @@ It finishes when the log ends with `kyty_precache: done`. Read the exit code wit
 | 12 | This GPU or driver is not the one given by `--expected-device` |
 | 3 | The Vulkan device could not be created |
 
-**To stop it, send one SIGTERM to `kyty_precache`** (`pkill -TERM -x kyty_precache`). It stops taking work, finishes the compilations that run, saves, and exits; running it again resumes. Never kill it hard, and never stop it twice in a row: the driver only writes the index of its disk cache when the process ends on its own, and a hard kill throws away hours of compilation.
+**To stop it, send one SIGTERM to `kyty_precache`** (`pkill -TERM -x kyty_precache`). It stops taking work, finishes the compilations that run, saves, and exits; running it again resumes. Never kill it hard, and never stop it twice in a row: the driver only writes the index of its disk cache when the process ends on its own, and a hard kill throws away hours of compilation. On Windows, **Stop and save** in `precook_gui.py` does the same: it creates the file named by `KYTY_PRECACHE_STOP_MARKER`, which `kyty_precache` checks every second, and the run exits with code 130.
 
 Progress is in the log: `kyty_precache: 125 s, queued modules …, queued pipelines …, modules done …` every five seconds, and `Pipeline manifest: idle at …` with the totals when the queue is empty.
 

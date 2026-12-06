@@ -199,7 +199,8 @@ void AuditBinaryCreation(const char* kind, uint64_t variant, bool lookup, std::s
 
 constexpr uint32_t                MaxComputeBinaryCount = 16;
 constexpr uint32_t                MaxComputeBinaryBytes = 32u << 20;
-constexpr std::array<char, 8>     ComputeBinaryMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '1', '\0'};
+constexpr std::array<char, 8>     ComputeBinaryInlineMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '1', '\0'};
+constexpr std::array<char, 8>     ComputeBinaryIndexMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '2', '\0'};
 std::atomic<uint64_t>             g_compute_binary_files {0};
 
 struct BinaryLookup {
@@ -322,7 +323,7 @@ ComputeBinaryKey ComputeBinaryKeyOf(const vk::PipelineBinaryKeyKHR& key) {
 }
 
 struct ComputeBinaryHeader {
-	std::array<char, 8> magic = ComputeBinaryMagic;
+	std::array<char, 8> magic = ComputeBinaryIndexMagic;
 	ComputeBinaryKey    device;
 	ComputeBinaryKey    pipeline;
 	uint32_t            count = 0;
@@ -341,6 +342,12 @@ static_assert(std::is_trivially_copyable_v<ComputeBinaryRecord>);
 constexpr size_t MaxComputeBinaryFile =
     sizeof(ComputeBinaryHeader) + MaxComputeBinaryCount * sizeof(ComputeBinaryRecord) + MaxComputeBinaryBytes;
 
+bool IsDriverDictionary(const ComputeBinaryKey& key) {
+	constexpr std::string_view Marker = "_NVDICT_";
+	return key.Valid() && std::string_view(reinterpret_cast<const char*>(key.bytes.data()), key.size).find(Marker) !=
+	                          std::string_view::npos;
+}
+
 struct ComputeBinaryHandles {
 	vk::Device                         device;
 	std::vector<vk::PipelineBinaryKHR> handles;
@@ -357,10 +364,48 @@ struct ComputeBinaryHandles {
 	ComputeBinaryHandles& operator=(const ComputeBinaryHandles&) = delete;
 };
 
+bool KnownComputeBinaryMagic(const ComputeBinaryHeader& header) {
+	return header.magic == ComputeBinaryIndexMagic || header.magic == ComputeBinaryInlineMagic;
+}
+
+std::string ComputeBinaryRecordName(uint64_t device, uint64_t checksum) {
+	return fmt::format("{:016x}-{:016x}.rec", device, checksum);
+}
+
+std::filesystem::path ComputeBinaryRecordPath(const std::filesystem::path& index, const ComputeBinaryKey& device,
+                                              uint64_t checksum) {
+	return index.parent_path() / ComputeBinaryRecordName(device.Hash(), checksum);
+}
+
+bool ReadComputeBinaryRecord(const std::filesystem::path& path, const ComputeBinaryRecord& record,
+                             std::vector<uint8_t>& bytes, BinaryLookup& lookup) {
+	std::ifstream file(path, std::ios::binary | std::ios::ate);
+	if (!file) {
+		lookup.reason = "record-missing";
+		return false;
+	}
+	if (file.tellg() != static_cast<std::streamoff>(record.size)) {
+		lookup.reason = "record-size";
+		return false;
+	}
+	bytes.resize(record.size);
+	file.seekg(0);
+	if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+		lookup.reason = "record-read";
+		return false;
+	}
+	if (XXH3_64bits(bytes.data(), bytes.size()) != record.checksum) {
+		lookup.reason = "record-checksum";
+		return false;
+	}
+	return true;
+}
+
 template <class CreateInfo>
 std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::filesystem::path& path,
                                                 const ComputeBinaryHeader& expected, CreateInfo info,
-                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty) {
+                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty,
+                                                bool omit_driver_dictionary) {
 	lookup = {};
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file) {
@@ -381,12 +426,13 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	ComputeBinaryHeader header;
 	std::memcpy(&header, bytes.data(), sizeof(header));
 	lookup.reason = "header";
-	if (header.magic != ComputeBinaryMagic || !header.device.Valid() || !header.pipeline.Valid() ||
+	if (!KnownComputeBinaryMagic(header) || !header.device.Valid() || !header.pipeline.Valid() ||
 	    header.device != expected.device || header.pipeline != expected.pipeline ||
 	    (header.count == 0 && !allow_empty) ||
 	    header.count > MaxComputeBinaryCount) {
 		return std::nullopt;
 	}
+	const bool shared = header.magic == ComputeBinaryIndexMagic;
 	const auto instantiate = [&]() -> std::optional<vk::Result> {
 		const auto result = MemoryTelemetry::Create(device, nullptr, info, pipeline);
 		if (result == vk::Result::eSuccess && pipeline) {
@@ -412,36 +458,57 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	std::vector<ComputeBinaryRecord> records(header.count);
 	std::memcpy(records.data(), bytes.data() + offset, header.count * sizeof(ComputeBinaryRecord));
 	offset += header.count * sizeof(ComputeBinaryRecord);
+	if (shared && offset != bytes.size()) {
+		lookup.reason = "size";
+		return std::nullopt;
+	}
+	const auto is_dictionary = [](const ComputeBinaryRecord& record) { return IsDriverDictionary(record.key); };
+	const auto dictionaries  = omit_driver_dictionary ? std::ranges::count_if(records, is_dictionary) : 0;
+	const bool omit          = dictionaries != 0 && std::cmp_not_equal(dictionaries, header.count);
+	uint32_t   count         = 0;
 	std::vector<vk::PipelineBinaryKeyKHR>  keys(header.count);
 	std::vector<vk::PipelineBinaryDataKHR> data(header.count);
+	std::vector<std::vector<uint8_t>>      stored(shared ? header.count : 0);
 	uint64_t                               total = 0;
 	for (uint32_t i = 0; i < header.count; i++) {
 		const auto& record = records[i];
 		total += record.size;
 		if (!record.key.Valid() || record.size == 0 || total > MaxComputeBinaryBytes ||
-		    bytes.size() - offset < record.size) {
+		    (!shared && bytes.size() - offset < record.size)) {
 			return std::nullopt;
 		}
-		if (XXH3_64bits(bytes.data() + offset, record.size) != record.checksum) {
-			lookup.reason = "checksum";
-			return std::nullopt;
+		uint8_t* blob = bytes.data() + offset;
+		if (shared) {
+			if (!ReadComputeBinaryRecord(ComputeBinaryRecordPath(path, header.device, record.checksum), record, stored[i],
+			                             lookup)) {
+				return std::nullopt;
+			}
+			blob = stored[i].data();
+		} else {
+			if (XXH3_64bits(blob, record.size) != record.checksum) {
+				lookup.reason = "checksum";
+				return std::nullopt;
+			}
+			offset += record.size;
 		}
-		keys[i].keySize = record.key.size;
-		std::memcpy(keys[i].key.data(), record.key.bytes.data(), record.key.size);
-		data[i].dataSize = record.size;
-		data[i].pData    = bytes.data() + offset;
-		offset += record.size;
+		if (!omit || !is_dictionary(record)) {
+			keys[count].keySize = record.key.size;
+			std::memcpy(keys[count].key.data(), record.key.bytes.data(), record.key.size);
+			data[count].dataSize = record.size;
+			data[count].pData    = blob;
+			count++;
+		}
 	}
 	if (offset != bytes.size()) {
 		lookup.reason = "size";
 		return std::nullopt;
 	}
-	const vk::PipelineBinaryKeysAndDataKHR keys_and_data {.binaryCount         = header.count,
+	const vk::PipelineBinaryKeysAndDataKHR keys_and_data {.binaryCount         = count,
 	                                                      .pPipelineBinaryKeys = keys.data(),
 	                                                      .pPipelineBinaryData = data.data()};
 	const vk::PipelineBinaryCreateInfoKHR  create {.pKeysAndDataInfo = &keys_and_data};
-	ComputeBinaryHandles                   handles(device, header.count);
-	vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = header.count,
+	ComputeBinaryHandles                   handles(device, count);
+	vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = count,
 	                                                .pPipelineBinaries   = handles.handles.data()};
 	const auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
 	if (result == vk::Result::eErrorDeviceLost) {
@@ -452,7 +519,7 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 		return std::nullopt;
 	}
 	vk::PipelineBinaryInfoKHR binaries {.pNext             = info.pNext,
-	                                    .binaryCount       = header.count,
+	                                    .binaryCount       = count,
 	                                    .pPipelineBinaries = handles.handles.data()};
 	info.pNext = &binaries;
 	return instantiate();
@@ -483,9 +550,7 @@ std::filesystem::path BinaryCachePath(const std::filesystem::path& path) {
 #endif
 }
 
-bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBinaryHeader& header,
-                            std::span<const ComputeBinaryRecord> records,
-                            std::span<const std::vector<uint8_t>> blobs) {
+bool ReplaceComputeBinaryFile(const std::filesystem::path& path, std::span<const std::span<const uint8_t>> parts) {
 	std::error_code error;
 	std::filesystem::create_directories(path.parent_path(), error);
 	auto temporary = path;
@@ -495,13 +560,10 @@ bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBina
 	{
 		std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
 		if (file) {
-			file.write(reinterpret_cast<const char*>(&header), sizeof(header));
-			if (!records.empty()) {
-				file.write(reinterpret_cast<const char*>(records.data()),
-				           static_cast<std::streamsize>(records.size_bytes()));
-			}
-			for (const auto& blob: blobs) {
-				file.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+			for (const auto part: parts) {
+				if (!part.empty()) {
+					file.write(reinterpret_cast<const char*>(part.data()), static_cast<std::streamsize>(part.size()));
+				}
 			}
 			file.close();
 			written = static_cast<bool>(file);
@@ -517,6 +579,29 @@ bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBina
 	return written;
 }
 
+bool ComputeBinaryRecordStored(const std::filesystem::path& path, std::span<const uint8_t> blob) {
+	std::ifstream file(path, std::ios::binary | std::ios::ate);
+	if (!file || file.tellg() != static_cast<std::streamoff>(blob.size())) return false;
+	std::vector<uint8_t> bytes(blob.size());
+	file.seekg(0);
+	return file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())) &&
+	       std::ranges::equal(bytes, blob);
+}
+
+bool WriteComputeBinaryRecord(const std::filesystem::path& path, std::span<const uint8_t> blob) {
+	if (ComputeBinaryRecordStored(path, blob)) return true;
+	const std::span<const uint8_t> parts[] {blob};
+	return ReplaceComputeBinaryFile(path, parts) || ComputeBinaryRecordStored(path, blob);
+}
+
+bool WriteComputeBinaryIndex(const std::filesystem::path& path, const ComputeBinaryHeader& header,
+                             std::span<const ComputeBinaryRecord> records) {
+	const std::span<const uint8_t> parts[] {
+	    {reinterpret_cast<const uint8_t*>(&header), sizeof(header)},
+	    {reinterpret_cast<const uint8_t*>(records.data()), records.size_bytes()}};
+	return ReplaceComputeBinaryFile(path, parts);
+}
+
 bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, ComputeBinaryHeader header,
                        vk::Pipeline pipeline, bool allow_empty) {
 	const vk::PipelineBinaryCreateInfoKHR create {.pipeline = pipeline};
@@ -525,7 +610,7 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 	    counted.pipelineBinaryCount > MaxComputeBinaryCount) {
 		return false;
 	}
-	if (counted.pipelineBinaryCount == 0) return allow_empty && WriteComputeBinaryFile(path, header, {}, {});
+	if (counted.pipelineBinaryCount == 0) return allow_empty && WriteComputeBinaryIndex(path, header, {});
 	ComputeBinaryHandles             handles(device, counted.pipelineBinaryCount);
 	vk::PipelineBinaryHandlesInfoKHR created {.pipelineBinaryCount = counted.pipelineBinaryCount,
 	                                          .pPipelineBinaries   = handles.handles.data()};
@@ -558,7 +643,12 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 		total += size;
 	}
 	header.count = created.pipelineBinaryCount;
-	return WriteComputeBinaryFile(path, header, records, blobs);
+	for (uint32_t i = 0; i < header.count; i++) {
+		if (!WriteComputeBinaryRecord(ComputeBinaryRecordPath(path, header.device, records[i].checksum), blobs[i])) {
+			return false;
+		}
+	}
+	return WriteComputeBinaryIndex(path, header, records);
 }
 
 bool PipelineBinaryOnDisk(const std::filesystem::path& path, const ComputeBinaryHeader& expected, bool allow_empty) {
@@ -568,7 +658,7 @@ bool PipelineBinaryOnDisk(const std::filesystem::path& path, const ComputeBinary
 	if (end < sizeof(ComputeBinaryHeader) || end > MaxComputeBinaryFile) return false;
 	ComputeBinaryHeader header;
 	file.seekg(0);
-	if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || header.magic != ComputeBinaryMagic ||
+	if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || !KnownComputeBinaryMagic(header) ||
 	    header.device != expected.device || header.pipeline != expected.pipeline || header.count > MaxComputeBinaryCount ||
 	    (header.count == 0 && !allow_empty)) {
 		return false;
@@ -578,10 +668,17 @@ bool PipelineBinaryOnDisk(const std::filesystem::path& path, const ComputeBinary
 	    !file.read(reinterpret_cast<char*>(records.data()), static_cast<std::streamsize>(header.count * sizeof(ComputeBinaryRecord)))) {
 		return false;
 	}
-	uint64_t total = sizeof(ComputeBinaryHeader) + header.count * sizeof(ComputeBinaryRecord);
+	const bool shared = header.magic == ComputeBinaryIndexMagic;
+	uint64_t   total  = sizeof(ComputeBinaryHeader) + header.count * sizeof(ComputeBinaryRecord);
 	for (const auto& record: records) {
 		if (!record.key.Valid() || record.size == 0) return false;
-		total += record.size;
+		if (shared) {
+			std::error_code error;
+			const auto      size = std::filesystem::file_size(ComputeBinaryRecordPath(path, header.device, record.checksum), error);
+			if (error || size != record.size) return false;
+		} else {
+			total += record.size;
+		}
 	}
 	return total == end;
 }
@@ -625,7 +722,9 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	const bool            retry_published = waited_published ||
 	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
-		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty);
+		const auto restored =
+		    RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty,
+		                          graphics.driver_id == vk::DriverId::eNvidiaProprietary);
 		if (PipelineCompileAuditEnabled()) {
 			std::string key;
 			for (uint32_t i = 0; i < header.pipeline.size; i++) {
@@ -734,6 +833,30 @@ bool PipelineBinariesUsable(const GraphicContext& graphics) {
 uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
 	if (!graphics.compute_pipeline_binaries || VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR == nullptr) return 0;
 	return ComputeBinaryDeviceKey(graphics).Hash();
+}
+
+std::optional<std::vector<std::string>> ComputeBinaryRecordNames(const std::filesystem::path& index) {
+	std::ifstream file(BinaryCachePath(index), std::ios::binary | std::ios::ate);
+	if (!file) return std::nullopt;
+	const auto          end = static_cast<uint64_t>(file.tellg());
+	ComputeBinaryHeader header;
+	file.seekg(0);
+	if (end < sizeof(header) || !file.read(reinterpret_cast<char*>(&header), sizeof(header)) ||
+	    !KnownComputeBinaryMagic(header) || !header.device.Valid() || header.count > MaxComputeBinaryCount) {
+		return std::nullopt;
+	}
+	std::vector<std::string> names;
+	if (header.magic != ComputeBinaryIndexMagic) return names;
+	std::vector<ComputeBinaryRecord> records(header.count);
+	if (end != sizeof(header) + records.size() * sizeof(ComputeBinaryRecord) ||
+	    (header.count != 0 && !file.read(reinterpret_cast<char*>(records.data()),
+	                                     static_cast<std::streamsize>(records.size() * sizeof(ComputeBinaryRecord))))) {
+		return std::nullopt;
+	}
+	for (const auto& record: records) {
+		names.push_back(ComputeBinaryRecordName(header.device.Hash(), record.checksum));
+	}
+	return names;
 }
 
 #endif
