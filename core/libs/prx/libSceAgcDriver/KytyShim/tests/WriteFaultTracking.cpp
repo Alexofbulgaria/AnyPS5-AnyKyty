@@ -7,12 +7,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 #ifdef _WIN32
 #include "kernel/memory.h"
+#include "prx/libSceAgcDriver/KytyShim/src/MemoryShim.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <windows.h>
 #endif
@@ -141,6 +143,80 @@ void CoalescedHostProtectionSpansMultiplePages() {
 	} else if (probe != 0) {
 		Check(Memory::FreeGuestMemory(probe, 4 * Block), "coalesce", "could not release probe block");
 	}
+}
+
+int g_holdPreparations = 0;
+
+bool CountHoldPreparation(uintptr_t, size_t) {
+	++g_holdPreparations;
+	return true;
+}
+
+DWORD ReadThroughPipe(void* destination, uint64_t value) {
+	HANDLE read_end  = nullptr;
+	HANDLE write_end = nullptr;
+	if (CreatePipe(&read_end, &write_end, nullptr, 0) == 0) return GetLastError();
+	DWORD moved = 0;
+	DWORD error = WriteFile(write_end, &value, sizeof(value), &moved, nullptr) != 0 && moved == sizeof(value) ? ERROR_SUCCESS : GetLastError();
+	if (error == ERROR_SUCCESS) {
+		error = ReadFile(read_end, destination, sizeof(value), &moved, nullptr) != 0 && moved == sizeof(value) ? ERROR_SUCCESS : GetLastError();
+	}
+	CloseHandle(read_end);
+	CloseHandle(write_end);
+	return error;
+}
+
+void HostWriteHoldKeepsKernelWritesLanding() {
+	namespace Memory = Libs::LibKernel::Memory;
+	using Mode = Common::VirtualMemory::Mode;
+	constexpr uint64_t Page  = 0x4000;
+	constexpr uint64_t Value = 0x0123456789abcdefull;
+	const auto address = Memory::AllocateRuntimeMemory(0, 2 * Page, Mode::ReadWrite, "host-write-hold");
+	if (address == 0) {
+		Check(false, "hold", "could not allocate the test range");
+		return;
+	}
+	auto* bytes = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(address));
+	Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::Read), "hold", "Read protect failed");
+	Check(ReadThroughPipe(bytes + 8, Value) != ERROR_SUCCESS, "hold", "a kernel write landed in a read-only range without a hold");
+	Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::ReadWrite), "hold", "ReadWrite protect failed");
+
+	GuestArena::GuestArenaSetHostWriteHold_nid_no_patch(&Memory::Shim::HoldHostWrite, &Memory::Shim::ReleaseHostWrite);
+	GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&CountHoldPreparation);
+	{
+		const GuestArena::HostWrite untouched(bytes + 8, sizeof(Value));
+	}
+	Check(g_holdPreparations == 0, "hold", "a hold nothing overrode prepared the range again at close");
+	{
+		const GuestArena::HostWrite destination(bytes + 8, sizeof(Value));
+		Check(destination.Open(), "hold", "the host write did not open");
+		Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::Read), "hold", "Read protect under a hold failed");
+		Check(ReadThroughPipe(bytes + 8, Value) == ERROR_SUCCESS, "hold", "a kernel write into an open host write failed");
+		Check(ReadThroughPipe(bytes + 0x1000, Value) != ERROR_SUCCESS, "hold", "the protection skipped the next host page outside the hold");
+		Check(ReadThroughPipe(bytes + Page, Value) != ERROR_SUCCESS, "hold", "the protection skipped pages outside the hold");
+	}
+	Check(g_holdPreparations == 1, "hold", "an overridden hold did not prepare the range again at close");
+	uint64_t back = 0;
+	std::memcpy(&back, bytes + 8, sizeof(back));
+	Check(back == Value, "hold", "the kernel write did not land");
+	Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::Read), "hold", "Read protect after the hold failed");
+	Check(ReadThroughPipe(bytes + 8, Value) != ERROR_SUCCESS, "hold", "the protection did not apply after the hold closed");
+	Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::ReadWrite), "hold", "ReadWrite protect before the nested holds failed");
+	{
+		const GuestArena::HostWrite outer(bytes, Page);
+		{
+			const GuestArena::HostWrite inner(bytes + 8, sizeof(Value));
+			Check(outer.Open() && inner.Open(), "hold", "the nested host writes did not open");
+		}
+		Check(Memory::ProtectGuestHostMemory(address, Page, Mode::Read), "hold", "Read protect under the outer hold failed");
+		Check(ReadThroughPipe(bytes + 8, Value) == ERROR_SUCCESS, "hold", "closing the inner hold dropped the outer one");
+	}
+	Check(Memory::ProtectGuestHostMemory(address, Page, Mode::Read), "hold", "Read protect after the nested holds failed");
+	Check(ReadThroughPipe(bytes + 8, Value) != ERROR_SUCCESS, "hold", "the protection did not apply after the nested holds closed");
+	GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(nullptr);
+	GuestArena::GuestArenaSetHostWriteHold_nid_no_patch(nullptr, nullptr);
+	Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::ReadWrite), "hold", "ReadWrite restore failed");
+	Check(Memory::FreeGuestMemory(address, 2 * Page), "hold", "could not free the test range");
 }
 #endif
 
@@ -442,6 +518,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 #ifdef _WIN32
 	ClampReadsCurrentHostProtection();
 	CoalescedHostProtectionSpansMultiplePages();
+	HostWriteHoldKeepsKernelWritesLanding();
 #endif
 	UncontendedLockCountsNothing();
 	ContentionIsCountedPerFamily();
