@@ -4912,12 +4912,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
 					    entry.flags == flags) {
 						cache.MaterializeWaitLabels(lookup_addr, lookup_size);
-						if (!cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
+						auto& mirror = *cache.GetGuestMirror();
+						if (!mirror.HasSpoiled() && mirror.Starved() == 0 &&
+						    !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
 							const uint64_t cpu_epoch = cache.CpuDirtyEpoch(lookup_addr, lookup_size);
 							const uint64_t gpu_epoch = cache.GpuWriteGeneration();
 							if (entry.cpu_epoch == cpu_epoch &&
 							    (entry.gpu_epoch == gpu_epoch ||
 							     cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size))) {
+								mirror.Use(lookup_addr, lookup_size);
 								entry.gpu_epoch = gpu_epoch;
 								compute_hit     = &entry;
 							}
