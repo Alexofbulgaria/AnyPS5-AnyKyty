@@ -226,6 +226,7 @@ KytyDllHost MakeHost() {
     host.guest_arena_set_gpu_fault_handler = [](bool (*handler)(void*)) { Quiet("GuestArenaSetGpuFaultHandler", [&] { GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handler); }); };
     host.guest_arena_set_host_write_filter = [](bool (*filter)(std::uintptr_t, std::size_t)) { Quiet("GuestArenaSetHostWriteFilter", [&] { GuestArena::GuestArenaSetHostWriteFilter_nid_no_patch(filter); }); };
     host.guest_arena_set_host_write_preparer = [](bool (*prepare)(std::uintptr_t, std::size_t)) { Quiet("GuestArenaSetHostWritePreparer", [&] { GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(prepare); }); };
+    host.guest_arena_set_host_write_hold = [](void (*hold)(std::uintptr_t, std::size_t), bool (*release)(std::uintptr_t, std::size_t)) { Quiet("GuestArenaSetHostWriteHold", [&] { GuestArena::GuestArenaSetHostWriteHold_nid_no_patch(hold, release); }); };
     host.guest_page_table_usage = [](std::uint64_t granularity, std::uint64_t* cpuEntries, std::uint64_t* gpuEntries) { Quiet("GuestPageTableUsage", [&] { GuestPageTableUsage_nid_no_patch(granularity, cpuEntries, gpuEntries); }); };
     host.guest_allocations_begin = [] { return Quiet("GuestAllocationsBegin", [] { return GuestAllocations::GuestAllocationsBegin_nid_postfix(); }); };
     host.guest_allocations_add = [](void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) { Quiet("GuestAllocationsAdd", [&] { GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, pointer, bytes, readable, writable, gpu); }); };

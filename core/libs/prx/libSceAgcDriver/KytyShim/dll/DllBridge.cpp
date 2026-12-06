@@ -274,6 +274,14 @@ struct HostWritePreparer {
     static constexpr const char* kName = "the host-write preparer";
 };
 
+struct HostWriteHold {
+    static constexpr const char* kName = "the host-write hold";
+};
+
+struct HostWriteRelease {
+    static constexpr const char* kName = "the host-write release";
+};
+
 struct ShutdownCallback {
     static constexpr const char* kName = "a shutdown callback";
 };
@@ -526,6 +534,10 @@ void GuestArenaSetHostWriteFilter_nid_no_patch(bool (*filter)(std::uintptr_t add
 
 void GuestArenaSetHostWritePreparer_nid_no_patch(bool (*prepare)(std::uintptr_t address, std::size_t bytes)) {
     Host(__func__)->guest_arena_set_host_write_preparer(KytyShim::Trampoline<HostWritePreparer, bool(std::uintptr_t, std::size_t)>::Bind(prepare));
+}
+
+void GuestArenaSetHostWriteHold_nid_no_patch(void (*hold)(std::uintptr_t address, std::size_t bytes), bool (*release)(std::uintptr_t address, std::size_t bytes)) {
+    Host(__func__)->guest_arena_set_host_write_hold(KytyShim::Trampoline<HostWriteHold, void(std::uintptr_t, std::size_t)>::Bind(hold), KytyShim::Trampoline<HostWriteRelease, bool(std::uintptr_t, std::size_t)>::Bind(release));
 }
 
 void* GuestAllocationsBegin_nid_postfix() {

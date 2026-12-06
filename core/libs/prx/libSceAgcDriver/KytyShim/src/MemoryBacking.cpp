@@ -417,7 +417,6 @@ bool FirstClamp(uint64_t vaddr, uint64_t size, uint64_t clamped) {
 	return reported.emplace(vaddr, size, clamped).second;
 }
 
-#ifndef _WIN32
 constexpr uint64_t HostPage = 0x1000;
 
 struct HostRange {
@@ -437,6 +436,7 @@ struct HostWriteHold {
 std::mutex g_host_write_holds_mutex;
 std::vector<HostWriteHold> g_host_write_holds;
 
+#ifndef _WIN32
 enum class PageKeep : uint8_t { Writable, Untouched };
 
 struct KeptRange {
@@ -990,7 +990,6 @@ bool ViewEnabled() {
 	return State().enabled.load(std::memory_order_acquire);
 }
 
-#ifndef _WIN32
 void HoldHostWrite(std::uintptr_t address, std::size_t bytes) {
 	GuestDeliveryLock lock(g_host_write_holds_mutex);
 	g_host_write_holds.push_back({HostPages(address, bytes)});
@@ -1006,7 +1005,6 @@ bool ReleaseHostWrite(std::uintptr_t address, std::size_t bytes) {
 	g_host_write_holds.pop_back();
 	return overridden;
 }
-#endif
 
 bool IsBacked(uint64_t vaddr, uint64_t size) {
 	if (!ValidRange(vaddr, size)) return false;
@@ -1611,11 +1609,40 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 	                              : (protection & PROT_EXEC) != 0                         ? PAGE_EXECUTE
 	                              : writable                                              ? PAGE_READWRITE
 	                                                                                      : PAGE_READONLY;
+	const DWORD held_protection = (protection & PROT_EXEC) != 0 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
 	if (!writable) RequireFramedGuest();
 	if (!writable) GuestArena::GuestArenaNoteHostProtection_nid_no_patch(vaddr, size, false);
 	const auto& mapped_pages = Pages();
 	const auto host_first = vaddr & ~uint64_t {0xfff};
 	const auto host_end = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
+	std::vector<HostRange> held;
+	std::optional<GuestDeliveryLock<std::mutex>> holds;
+	if (!writable) {
+		holds.emplace(g_host_write_holds_mutex);
+		for (auto& hold : g_host_write_holds) {
+			if (hold.pages.first >= host_end || hold.pages.end <= host_first) continue;
+			hold.overridden = true;
+			held.push_back(hold.pages);
+		}
+		std::sort(held.begin(), held.end(), [](const HostRange& left, const HostRange& right) { return left.first < right.first; });
+	}
+	const auto protect_run = [](uint64_t start, uint64_t stop, DWORD run_protection) {
+		DWORD previous = 0;
+		if (VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(start)), stop - start, run_protection, &previous) != 0) return true;
+		for (auto cursor = start; cursor < stop;) {
+			MEMORY_BASIC_INFORMATION memory {};
+			if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cursor)), &memory, sizeof(memory)) != sizeof(memory)) return false;
+			const auto region_end = std::min<uint64_t>(stop, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+			const bool read_only_view = memory.Type == MEM_MAPPED && (memory.AllocationProtect == PAGE_READONLY || memory.AllocationProtect == PAGE_EXECUTE_READ);
+			const DWORD view_protection = !read_only_view ? run_protection
+			                              : run_protection == PAGE_READWRITE ? PAGE_READONLY
+			                              : run_protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ
+			                                                                        : run_protection;
+			if (memory.State == MEM_COMMIT && VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(cursor)), region_end - cursor, view_protection, &previous) == 0) return false;
+			cursor = region_end;
+		}
+		return true;
+	};
 	for (auto start = host_first; start < host_end;) {
 		const bool mapped = mapped_pages.Load(start >> PageBits) != 0;
 		auto stop = std::min(host_end, (start | PageMask) + 1u);
@@ -1623,21 +1650,16 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 			stop = std::min(host_end, stop + PageSize);
 		}
 		if (mapped) {
-			DWORD previous = 0;
-			if (VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(start)), stop - start, host_protection, &previous) == 0) {
-				for (auto cursor = start; cursor < stop;) {
-					MEMORY_BASIC_INFORMATION memory {};
-					if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cursor)), &memory, sizeof(memory)) != sizeof(memory)) return false;
-					const auto region_end = std::min<uint64_t>(stop, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-					const bool read_only_view = memory.Type == MEM_MAPPED && (memory.AllocationProtect == PAGE_READONLY || memory.AllocationProtect == PAGE_EXECUTE_READ);
-					const DWORD view_protection = !read_only_view ? host_protection
-					                              : host_protection == PAGE_READWRITE ? PAGE_READONLY
-					                              : host_protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ
-					                                                                         : host_protection;
-					if (memory.State == MEM_COMMIT && VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(cursor)), region_end - cursor, view_protection, &previous) == 0) return false;
-					cursor = region_end;
-				}
+			auto cursor = start;
+			for (const auto& range : held) {
+				if (cursor >= stop) break;
+				if (range.end <= cursor || range.first >= stop) continue;
+				if (range.first > cursor && !protect_run(cursor, range.first, host_protection)) return false;
+				const auto held_end = std::min(stop, range.end);
+				if (!protect_run(std::max(cursor, range.first), held_end, held_protection)) return false;
+				cursor = held_end;
 			}
+			if (cursor < stop && !protect_run(cursor, stop, host_protection)) return false;
 		}
 		start = stop;
 	}

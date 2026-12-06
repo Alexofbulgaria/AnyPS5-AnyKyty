@@ -46,10 +46,8 @@ std::atomic<void (*)(std::uintptr_t, std::size_t)> hostReadHook{nullptr};
 
 #if defined(ANYPS5_KYTY)
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> hostWritePreparer{nullptr};
-#ifndef _WIN32
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHold{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> hostWriteRelease{nullptr};
-#endif
 
 #ifdef _WIN32
 std::atomic<bool (*)(void*)> gpuFaultHandler{nullptr};
@@ -189,7 +187,6 @@ void prepareHostWrite(const void* pointer, std::size_t bytes) {
     static_cast<void>(prepare(address, bytes));
 }
 
-#ifndef _WIN32
 void holdHostWrite(const void* pointer, std::size_t bytes) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(pointer)) return;
     if (const auto hold = hostWriteHold.load(std::memory_order_acquire)) hold(reinterpret_cast<std::uintptr_t>(pointer), bytes);
@@ -200,7 +197,6 @@ void releaseHostWrite(const void* pointer, std::size_t bytes) {
     const auto release = hostWriteRelease.load(std::memory_order_acquire);
     if (release != nullptr && release(reinterpret_cast<std::uintptr_t>(pointer), bytes)) prepareHostWrite(pointer, bytes);
 }
-#endif
 #endif
 
 #ifdef _WIN32
@@ -1314,13 +1310,11 @@ void GuestArenaSetHostWritePreparer_nid_no_patch(bool (*prepare)(std::uintptr_t,
     hostWritePreparer.store(prepare, std::memory_order_release);
 }
 
-#ifndef _WIN32
 void GuestArenaSetHostWriteHold_nid_no_patch(void (*hold)(std::uintptr_t, std::size_t), bool (*release)(std::uintptr_t, std::size_t)) {
     hostWriteHold.store(nullptr, std::memory_order_release);
     hostWriteRelease.store(release, std::memory_order_release);
     hostWriteHold.store(hold, std::memory_order_release);
 }
-#endif
 
 #ifdef _WIN32
 void GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(void*)) {
@@ -1370,9 +1364,14 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
     if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #ifdef _WIN32
 #if defined(ANYPS5_KYTY)
+    holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
-#endif
+    const bool open = WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    if (!open) releaseHostWrite(pointer, bytes);
+    return open;
+#else
     return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+#endif
 #elif defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
@@ -1396,6 +1395,9 @@ void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
 void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+#if defined(ANYPS5_KYTY)
+    releaseHostWrite(pointer, bytes);
+#endif
 #elif defined(ANYPS5_KYTY)
     releaseHostWrite(pointer, bytes);
 #else
@@ -1407,9 +1409,14 @@ std::uint64_t GuestArenaOpenHostWrite_nid_no_patch(void* pointer, std::size_t by
     if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #ifdef _WIN32
 #if defined(ANYPS5_KYTY)
+    holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
-#endif
+    const auto token = WindowsMappings::Get().OpenHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    if (token == 0) releaseHostWrite(pointer, bytes);
+    return token;
+#else
     return WindowsMappings::Get().OpenHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+#endif
 #elif defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
@@ -1424,6 +1431,9 @@ void GuestArenaCloseHostWrite_nid_no_patch(void* pointer, std::size_t bytes, std
     if (token == 0) return;
 #ifdef _WIN32
     WindowsMappings::Get().CloseHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, token);
+#if defined(ANYPS5_KYTY)
+    releaseHostWrite(pointer, bytes);
+#endif
 #elif defined(ANYPS5_KYTY)
     releaseHostWrite(pointer, bytes);
 #else

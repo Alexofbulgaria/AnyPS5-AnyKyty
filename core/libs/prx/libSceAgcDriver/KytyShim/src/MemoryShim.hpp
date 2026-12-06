@@ -20,10 +20,8 @@ bool SetGpuRangeHooks(RangeHook map, RangeHook unmap, MapAdmission admit = nullp
 [[noreturn]] void RefuseGpuMappings();
 [[nodiscard]] uint64_t ProbeCalls();
 void EnableView();
-#ifndef _WIN32
 void HoldHostWrite(std::uintptr_t address, std::size_t bytes);
 bool ReleaseHostWrite(std::uintptr_t address, std::size_t bytes);
-#endif
 [[nodiscard]] uint64_t DirectMappedBytes();
 
 }
