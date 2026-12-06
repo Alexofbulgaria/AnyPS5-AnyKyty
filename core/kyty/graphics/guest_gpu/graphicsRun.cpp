@@ -4069,12 +4069,14 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			const uint32_t value32 = static_cast<uint32_t>(data);
 			const void*    payload = data_sel == 1 ? static_cast<const void*>(&value32)
 			                                       : static_cast<const void*>(&data);
-			if (buffers.WriteGpuLabel(vaddr, payload, size)) {
+			BufferCache::GpuLabelToken token {};
+			if (buffers.WriteGpuLabel(vaddr, payload, size, &token)) {
 				g_label_stats.gpu_ordered.fetch_add(1, std::memory_order_relaxed);
 				NoteLabelAddress(vaddr);
 				g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 				GetScheduler().DeferLabelWrite(
-				    [this, publication] {
+				    [this, token, publication] {
+					    m_renderer.GetBufferCache().CompleteGpuLabel(token);
 					    g_deferred_labels.fetch_sub(1, std::memory_order_release);
 					    if (publication) {
 						    publication->store(true, std::memory_order_release);
