@@ -109,7 +109,7 @@ The game reads the stamp from the first eight bytes of `<TITLE>.shaders`. A stor
 
 ## The store: `tools/precache/cache_store.py`
 
-The store is a folder: `shared/`, `by-stamp/<stamp>[/rt-emulated]/`, `compute-binaries/`, `nvcache/`. Everything under `shared/` and `by-stamp/` is written under `shared/.lock` (an exclusive `flock`) and replaced atomically, so two sessions and a precook can use it together. The root is `--root`, or `$PRECOOK_CACHE_ROOT`, or `./precook-cache`. The stem is `--stem` or the single `*.code` found in the cache or in `shared/` (`$PRECOOK_STEM`); `--title` (`$PRECOOK_TITLE`) sets the file name stem of the store when the title id itself contains an underscore.
+The store is a folder: `shared/`, `by-stamp/<stamp>[/rt-emulated]/`, `compute-binaries/`, `nvcache/`. Everything under `shared/` and `by-stamp/` is written under `shared/.lock` (an exclusive `flock`, `msvcrt.locking` on Windows) and replaced atomically, so two sessions and a precook can use it together. On Windows the `.compute-v1` link of a session folder is a junction, and the shared manifest is a copy when the account cannot create symbolic links (Developer Mode off), so run `prepare` again after a `merge` to pass the new manifest on. `prepare` and `import-stamp` replace the links WSL makes on a Windows drive, which Windows programs cannot open. The root is `--root`, or `$PRECOOK_CACHE_ROOT`, or `./precook-cache`. The stem is `--stem` or the single `*.code` found in the cache or in `shared/` (`$PRECOOK_STEM`); `--title` (`$PRECOOK_TITLE`) sets the file name stem of the store when the title id itself contains an underscore.
 
 | Command | Does |
 |---|---|
@@ -216,7 +216,7 @@ python3 tools/tests/test_kyty_precook_audit.py
 python3 tools/tests/test_startup_gate.py
 ```
 
-They are registered in `CMakeLists.txt` as `kyty_precache_store`, `kyty_precache_crash_gdb`, `kyty_precook_audit` and `kyty_startup_gate`. The store tests build real code stores, manifests and translated stores (zstd frames with xxh3 checksums) in a temporary folder; they need `libzstd` and `libxxhash` for the `drop` tests and skip them without. None of them needs a GPU or a title.
+They are registered in `CMakeLists.txt` as `kyty_precache_store`, `kyty_precache_crash_gdb`, `kyty_precook_audit` and `kyty_startup_gate`. The store tests build real code stores, manifests and translated stores (zstd frames with xxh3 checksums) in a temporary folder; they need `libzstd` and `libxxhash` for the `drop` tests (on Windows, Python 3.14 and the build's `xxhash.dll`, found through `ANYPS5_XXHASH_DLL` or `PATH`) and skip them without. None of them needs a GPU or a title.
 
 ## What is not generic yet
 
