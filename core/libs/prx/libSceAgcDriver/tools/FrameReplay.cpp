@@ -1721,7 +1721,7 @@ void configureEnvironment(const Options& options, ColdDriverCacheGuard& cold_dri
                 std::chrono::steady_clock::now().time_since_epoch().count());
             const auto tag = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&options));
             const auto dir = base / ("anyps5-cold-gl-" + std::to_string(stamp) + "-" + std::to_string(tag));
-            if (std::filesystem::create_directories(dir, ec) || !ec) {
+            if (std::filesystem::create_directories(dir, ec)) {
                 cold_driver_cache.dir = dir;
                 cache_path = dir.string();
             }
