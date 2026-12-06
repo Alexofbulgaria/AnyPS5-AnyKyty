@@ -2485,7 +2485,7 @@ bool GuestGpu::Process(Submission& submission) {
 			if (m_batch_open && !submission.yielded &&
 			    ((!waiting_for_sample && (!complete || !HasReadyCommands())) ||
 			     (waiting_on_host && !HasReadyCommands()))) {
-				cp.BufferFlush(waiting_on_host);
+				cp.BufferFlush(!complete);
 				m_batch_open = false;
 			}
 #if defined(ANYPS5_KYTY)
