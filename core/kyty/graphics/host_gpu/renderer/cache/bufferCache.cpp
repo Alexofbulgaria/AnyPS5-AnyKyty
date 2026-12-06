@@ -2095,6 +2095,11 @@ void BufferCache::RequestUnimportedRange(uint64_t vaddr, uint64_t size) {
 	m_host_view->ForEachGap(begin, end - begin, [this](uint64_t from, uint64_t to) { RequestDeviceRange(from, to - from); });
 }
 
+bool BufferCache::HasUnimportedLayout(uint64_t mapping_epoch) const noexcept {
+	if (m_host_view == nullptr || m_host_view->HasRefreshableHoles()) return false;
+	return std::array<uint64_t, 3> {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()} == m_unimported_layout;
+}
+
 uint64_t BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion) {
 	m_host_view->Refresh(m_guest_mirror->Base(), m_guest_mirror->GuestSpan());
 	const std::array layout {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()};

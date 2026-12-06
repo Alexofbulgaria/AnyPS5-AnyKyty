@@ -136,6 +136,8 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 		m_arrivals.clear();
 		m_arrived.store(false, std::memory_order_release);
 		m_holes.clear();
+		m_has_holes.store(false, std::memory_order_release);
+		m_has_refreshable_holes.store(false, std::memory_order_release);
 		doomed.reserve(doomed.size() + m_imports.size());
 		for (auto& [guest, import]: m_imports) doomed.push_back(import);
 		m_imports.clear();
@@ -203,7 +205,7 @@ bool GuestHostView::Overlaps(uint64_t vaddr, uint64_t size) const {
 
 void GuestHostView::HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const {
 	holes.clear();
-	if (size == 0 || UINT64_MAX - vaddr < size) return;
+	if (size == 0 || UINT64_MAX - vaddr < size || !HasHoles()) return;
 	const auto      end  = vaddr + size;
 	std::lock_guard lock(m_mutex);
 	auto            at   = m_holes.upper_bound(vaddr);
@@ -223,10 +225,6 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 			into.epoch         = UINT64_MAX;
 		}
 	};
-	if (!holes.empty()) {
-		m_holes_version++;
-		m_generation.fetch_add(1, std::memory_order_release);
-	}
 	for (const auto& run: holes) {
 		if (run.guest >= run.end) continue;
 		auto guest = run.guest;
@@ -258,16 +256,21 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 		}
 		m_holes.emplace(guest, hole);
 	}
+	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
+	m_has_refreshable_holes.store(
+	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
+	    std::memory_order_release);
+	if (!holes.empty()) {
+		m_holes_version++;
+		m_generation.fetch_add(1, std::memory_order_release);
+	}
 }
 
 void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 	auto at = m_holes.upper_bound(begin);
 	if (at != m_holes.begin() && std::prev(at)->second.end > begin) --at;
 	std::vector<std::pair<uint64_t, Hole>> kept;
-	if (at != m_holes.end() && at->first < end) {
-		m_holes_version++;
-		m_generation.fetch_add(1, std::memory_order_release);
-	}
+	const bool                             changed = at != m_holes.end() && at->first < end;
 	while (at != m_holes.end() && at->first < end) {
 		const auto guest = at->first;
 		const auto hole  = at->second;
@@ -290,6 +293,14 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 		at = m_holes.erase(at);
 	}
 	for (const auto& [guest, hole]: kept) m_holes.emplace(guest, hole);
+	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
+	m_has_refreshable_holes.store(
+	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
+	    std::memory_order_release);
+	if (changed) {
+		m_holes_version++;
+		m_generation.fetch_add(1, std::memory_order_release);
+	}
 }
 
 void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
@@ -608,7 +619,7 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 }
 
 void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
-	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size) return;
+	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size || !HasRefreshableHoles()) return;
 	uint64_t       guest_blocks  = 0;
 	uint64_t       direct_blocks = 0;
 	const uint8_t* view          = nullptr;
@@ -721,7 +732,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 }
 
 void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
-	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size) return;
+	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size || !HasHoles()) return;
 	const auto                             first = Common::AlignDown(vaddr, JoinBytes);
 	const auto                             last  = Common::AlignUp(vaddr + size, JoinBytes);
 	std::vector<std::pair<uint64_t, Hole>> claimed;

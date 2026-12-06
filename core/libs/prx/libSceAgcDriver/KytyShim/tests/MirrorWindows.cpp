@@ -66,6 +66,7 @@ struct MirrorWindowsTestAccess {
 		graphics.m_memory_usage_override   = usage;
 	}
 	static void ForgetMemory(GraphicContext& graphics) { graphics.m_memory_override_enabled = false; }
+	static GuestHostView::HoleChecks TakeHoleChecks(BufferCache& cache) { return cache.m_host_view->TakeHoleChecks(); }
 };
 
 }
@@ -1973,6 +1974,9 @@ const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmen
 			const auto target_bytes = segmented ? 2 * Piece : Bytes;
 			if (totals.bytes != target_bytes || totals.pending != Bytes - target_bytes ||
 			    (view->Lookup(Address + Untouched) == 0) != segmented) return "the Windows import did not match its expected piece coverage";
+			if (segmented && (!view->HasHoles() || !view->HasRefreshableHoles() || cache.HasUnimportedLayout(renderer.MappingEpoch()))) {
+				return "deferred Windows holes did not keep refreshable-hole tracking active";
+			}
 			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address), FirstValue) ||
 			    !ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + Last), LastValue)) return "the GPU did not read the Windows sparse imported edges";
 			if (!segmented && !ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + Late), 0)) return "the whole import did not read a zero hole";
@@ -1996,6 +2000,16 @@ const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmen
 			renderer.PrepareBda(false, true);
 			if (segmented && (view->Generation() == before_unknown || view->Totals().pending != 0 || view->Totals().bytes != target_bytes)) {
 				return "unknown GPU read reach did not drain the remaining deferred Windows pieces";
+			}
+			if (segmented) {
+				if (view->HasRefreshableHoles() || !cache.HasUnimportedLayout(renderer.MappingEpoch())) {
+					return "draining deferred Windows holes did not clear refreshable-hole state";
+				}
+				static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+				renderer.PrepareBda(false, true);
+				if (MirrorWindowsTestAccess::TakeHoleChecks(cache).refreshes != 0) {
+					return "full BDA preparation refreshed holes after deferred Windows holes were drained";
+				}
 			}
 			if (!reads(Unknown, UnknownValue) ||
 			    !reads(Untouched, 0)) return "unknown GPU read reach missed a late unflushed CPU write or an untouched hole";
@@ -2308,6 +2322,9 @@ const char* CheckSparseImport(GraphicContext& graphics) {
 		}
 		if (view->Lookup(Sparse + Later) != 0 || view->Lookup(Sparse + Untouched) != 0) return "a hole of a sparse range is imported";
 		if (view->Totals().pending < Bytes - Written.size() * (GuestHostView::JoinBytes + Page)) return "the holes of a sparse range are not kept";
+		if (!view->HasHoles() || !view->HasRefreshableHoles() || buffers.HasUnimportedLayout(renderer.MappingEpoch())) {
+			return "host-backed sparse holes did not keep refreshable-hole tracking active";
+		}
 		*reinterpret_cast<volatile uint64_t*>(Sparse + Later) = 0x5eed5eed00c0ffeeull;
 		buffers.RequestUnimportedRange(Sparse + Later, sizeof(uint64_t));
 		if (!reads(Sparse + Later)) return "a hole written after the import was not imported when the GPU asked for it";
@@ -2323,7 +2340,9 @@ const char* CheckSparseImport(GraphicContext& graphics) {
 	};
 	const auto* failure = verify();
 	renderer.UnmapMemory(Sparse, Bytes);
-	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0)) failure = "an unmap of a sparse range kept its holes";
+	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0 || view->HasHoles() || view->HasRefreshableHoles())) {
+		failure = "an unmap of a sparse range kept its holes";
+	}
 	if (DoMunmap_nid_no_patch(mapped, Bytes) != 0 && failure == nullptr) failure = "could not unmap a sparse guest range";
 	return failure;
 #endif
@@ -2389,6 +2408,9 @@ const char* CheckManyImports(GraphicContext& graphics) {
 			if (!reads(Many + at)) return "a written slice of many imports does not read its guest memory";
 		}
 		if (view->Totals().holes != 1 || view->Totals().pending != HoleBytes) return "the holes of adjacent imports are not kept as one hole";
+		if (!view->HasHoles() || !view->HasRefreshableHoles() || buffers.HasUnimportedLayout(renderer.MappingEpoch())) {
+			return "adjacent host-backed holes did not keep refreshable-hole tracking active";
+		}
 		*reinterpret_cast<volatile uint64_t*>(Many + Written) = 0x5eed5eed00c0ffeeull;
 		renderer.PrepareBda(false, true);
 		if (!reads(Many + Written)) return "a dispatch with no known reach did not import a page written in the hole of adjacent imports";
@@ -2402,14 +2424,75 @@ const char* CheckManyImports(GraphicContext& graphics) {
 	};
 	const auto* failure = verify();
 	renderer.UnmapMemory(Many, Bytes);
-	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0)) failure = "an unmap of many imports kept their holes";
+	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0 || view->HasHoles() || view->HasRefreshableHoles())) {
+		failure = "an unmap of many imports kept their holes";
+	}
 	if (DoMunmap_nid_no_patch(mapped, Bytes) != 0 && failure == nullptr) failure = "could not unmap the guest range of many imports";
 	return failure;
 #endif
 }
+
+const char* CheckRefreshableHolesFastPath(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t Page       = GuestHostView::PageSize;
+	constexpr uint64_t FirstSpan  = 2 * Page;
+	constexpr uint64_t SecondSpan = Page;
+	constexpr uint64_t SecondAt   = FirstSpan;
+	constexpr uint64_t FirstWord  = 0x3141592653589793ull;
+	constexpr uint64_t SecondWord = 0x2718281828459045ull;
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache  = renderer.GetBufferCache();
+	auto*       mirror = cache.GetGuestMirror();
+	const auto* view   = cache.GetGuestHostView();
+	if (view == nullptr) return "the refreshable-hole fast-path fixture has no guest host view";
+	*reinterpret_cast<uint64_t*>(address) = FirstWord;
+	if (!renderer.MapMemory(address, FirstSpan)) return "could not admit the refreshable-hole fast-path fixture";
+	const auto verify = [&]() -> const char* {
+		renderer.PrepareBda(false, true);
+		if (view->HasRefreshableHoles()) return "a fully resident flexible range reported refreshable holes";
+		if (!cache.HasUnimportedLayout(renderer.MappingEpoch())) return "full BDA preparation did not cache the unimported layout";
+		static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+		renderer.PrepareBda(false, true);
+		renderer.PrepareBda(false, true);
+		if (MirrorWindowsTestAccess::TakeHoleChecks(cache).refreshes != 0) {
+			return "repeated full BDA preparation refreshed holes when no refreshable holes existed";
+		}
+		*reinterpret_cast<uint64_t*>(address + SecondAt) = SecondWord;
+		if (!renderer.MapMemory(address + SecondAt, SecondSpan)) return "could not admit the second refreshable-hole range";
+		if (cache.HasUnimportedLayout(renderer.MappingEpoch())) return "mapping a new range did not invalidate the unimported layout cache";
+		renderer.PrepareBda(false, true);
+		if (!cache.HasUnimportedLayout(renderer.MappingEpoch())) return "full BDA preparation after a new mapping did not refresh the unimported layout cache";
+		AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+		const auto    imported = view->Lookup(address + SecondAt);
+		if (imported != 0) {
+			reader.Record(scheduler, imported, sizeof(uint64_t));
+		} else {
+			if (!mirror->Requested(address + SecondAt, sizeof(uint64_t))) return "full BDA preparation did not request the newly mapped unimported range";
+			reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(address + SecondAt), sizeof(uint64_t));
+		}
+		Finish(scheduler);
+		const auto words = reader.Words(sizeof(uint64_t));
+		if (std::memcmp(words.data(), &SecondWord, sizeof(SecondWord)) != 0) {
+			return "full BDA preparation after a new mapping did not expose the newly written word";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(address, FirstSpan + SecondSpan);
+	Finish(scheduler);
+	if (failure == nullptr && (view->HasHoles() || view->HasRefreshableHoles())) {
+		failure = "unmapping the refreshable-hole fast-path fixture left hole flags set";
+	}
+	return failure;
+}
 }
 
-extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
+extern "C" int RunKytyMirrorWindowsTest(int mode) {
+	const bool sparse_import_only     = mode == 1;
+	const bool refreshable_holes_only = mode == 2;
 	Common::InitializeThreads();
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
@@ -2440,12 +2523,12 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	}
 #ifdef _WIN32
 	const auto* mode_value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
-	const std::string_view mode = mode_value == nullptr ? "" : mode_value;
-	const bool segmented = mode == "1" || mode == "transient";
+	const std::string_view sparse_mode = mode_value == nullptr ? "" : mode_value;
+	const bool segmented = sparse_mode == "1" || sparse_mode == "transient";
 	const auto* benchmark_value = std::getenv("ANYPS5_TEST_WINDOWS_SPARSE_DIRECT_BENCHMARK");
 	const std::string_view benchmark = benchmark_value == nullptr ? "" : benchmark_value;
-	if (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline" || benchmark == "post-unknown-shader") {
-		const auto* failure = segmented || mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, mode, benchmark, benchmark == "post-unknown-pipeline") :
+	if (!refreshable_holes_only && (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline" || benchmark == "post-unknown-shader")) {
+		const auto* failure = segmented || sparse_mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, sparse_mode, benchmark, benchmark == "post-unknown-pipeline") :
 		                      "the Windows benchmark requires observe, 1, or transient sparse direct mode";
 		if (failure != nullptr) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
@@ -2461,7 +2544,25 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 		std::fprintf(stderr, "%s: FAILED: could not map guest backing\n", Name);
 		return 1;
 	}
-	const auto  address = reinterpret_cast<uint64_t>(guest);
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	if (refreshable_holes_only) {
+		const auto* failure = CheckRefreshableHolesFastPath(graphics, address);
+#ifdef _WIN32
+		if (failure == nullptr && (segmented || sparse_mode == "observe")) {
+			failure = CheckWindowsSparseDirectImport(graphics, segmented);
+		}
+#endif
+		if (sceKernelMunmap(address, GuestBytes) != 0) {
+			std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
+			return 1;
+		}
+		if (failure != nullptr) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+		std::printf("%s: refreshable holes ok\n", Name);
+		return 0;
+	}
 	const auto* failure = CheckWindows(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
@@ -2477,10 +2578,11 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCut(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, false);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckRefreshableHolesFastPath(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
 #ifdef _WIN32
-	if (failure == nullptr && g_skipped.empty() && (segmented || mode == "observe")) {
+	if (failure == nullptr && g_skipped.empty() && (segmented || sparse_mode == "observe")) {
 		failure = CheckWindowsSparseDirectImport(graphics, segmented);
 		if (failure == nullptr) failure = CheckWindowsSparseDirectFallback(graphics, address);
 		if (failure == nullptr && segmented) failure = CheckWindowsSparseDirectRetirement(graphics);

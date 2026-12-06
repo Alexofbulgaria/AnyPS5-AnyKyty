@@ -1678,41 +1678,50 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 		m_buffer_cache.NoteDeviceAddressUse(tracking);
 		m_indirect_write_tables.TrackWriteBitmap();
 	}
-	std::shared_lock lock(m_mapped_ranges_mutex);
 	if (full_sync) {
-		const bool audit = !m_first_bda_expansion_reported && HostImportAuditEnabled();
-		const auto bound_before = audit ? m_buffer_cache.GetGuestMirror()->BoundBytes() : 0;
-		const auto newly_requested = m_buffer_cache.RequestUnimportedRanges(m_mapped_ranges, m_mapped_ranges_version, audit);
-		if (newly_requested != 0) {
-			m_first_bda_expansion_reported = true;
-			const auto [caller, reason] = DescribeBdaFullSync(cause.reason);
-			const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-			    std::chrono::system_clock::now().time_since_epoch()).count();
-			const auto& record_failure = cause.record_reach_failure;
-			const auto detail = audit && record_failure.reason != nullptr
-			                        ? fmt::format(" record_check={} record_failure={} record_stage={}",
-			                                      record_failure.check, record_failure.reason,
-			                                      ShaderRecompiler::StageName(record_failure.stage))
-			                        : std::string {};
-			Log::WriteToConsoleAndLog(fmt::format(
-			    "[kyty-bda-full-sync] unix_ms={} frame={} tick={} mapping_epoch={} caller={} reason={} shader_hash={:016x} "
-			    "newly_requested_bytes={} mirror_bound_bytes_before={}{}\n",
-			    unix_ms, FrameNumber(), m_command_scheduler.CurrentTick(), m_mapped_ranges_version, caller, reason,
-			    cause.shader_hash, newly_requested, bound_before, detail));
+		const auto mapping_epoch = m_mapping_epoch.load(std::memory_order_acquire);
+		const auto reg_epoch     = m_buffer_cache.RegisterEpoch();
+		const bool same_layout   = reg_epoch == m_bda_sync_epochs[1] && mapping_epoch == m_bda_sync_epochs[2];
+		const bool needs_sync =
+		    (!same_layout || m_bda_synced_generation != m_bda_generation) &&
+		    (RegionManager::CpuDirtyEpoch() != m_bda_sync_epochs[0] || !same_layout || m_buffer_cache.HasKeptPages());
+		if (needs_sync || !m_buffer_cache.HasUnimportedLayout(mapping_epoch)) {
+			std::shared_lock lock(m_mapped_ranges_mutex);
+			const bool audit = !m_first_bda_expansion_reported && HostImportAuditEnabled();
+			const auto bound_before = audit ? m_buffer_cache.GetGuestMirror()->BoundBytes() : 0;
+			const auto newly_requested =
+			    m_buffer_cache.RequestUnimportedRanges(m_mapped_ranges, m_mapped_ranges_version, audit);
+			if (newly_requested != 0) {
+				m_first_bda_expansion_reported = true;
+				const auto [caller, reason] = DescribeBdaFullSync(cause.reason);
+				const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+				    std::chrono::system_clock::now().time_since_epoch()).count();
+				const auto& record_failure = cause.record_reach_failure;
+				const auto detail = audit && record_failure.reason != nullptr
+				                        ? fmt::format(" record_check={} record_failure={} record_stage={}",
+				                                      record_failure.check, record_failure.reason,
+				                                      ShaderRecompiler::StageName(record_failure.stage))
+				                        : std::string {};
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-bda-full-sync] unix_ms={} frame={} tick={} mapping_epoch={} caller={} reason={} shader_hash={:016x} "
+				    "newly_requested_bytes={} mirror_bound_bytes_before={}{}\n",
+				    unix_ms, FrameNumber(), m_command_scheduler.CurrentTick(), m_mapped_ranges_version, caller, reason,
+				    cause.shader_hash, newly_requested, bound_before, detail));
+			}
+			const std::array<uint64_t, 3> epochs {RegionManager::CpuDirtyEpoch(),
+			                                      m_buffer_cache.RegisterEpoch(), m_mapped_ranges_version};
+			const bool locked_same_layout = epochs[1] == m_bda_sync_epochs[1] && epochs[2] == m_bda_sync_epochs[2];
+			if ((epochs != m_bda_sync_epochs || m_buffer_cache.HasKeptPages()) &&
+			    (!locked_same_layout || m_bda_synced_generation != m_bda_generation)) {
+				m_bda_synced_generation = m_bda_generation;
+				for (const auto& [vaddr, size]: m_bda_mapped_since_sync) {
+					m_buffer_cache.ForceSynchronization(vaddr, size);
+				}
+				m_bda_mapped_since_sync.clear();
+				m_buffer_cache.SynchronizeBuffersInRanges(m_mapped_ranges, false);
+				m_bda_sync_epochs = epochs;
+			}
 		}
-	}
-	const std::array<uint64_t, 3> epochs {RegionManager::CpuDirtyEpoch(),
-	                                      m_buffer_cache.RegisterEpoch(), m_mapped_ranges_version};
-	const bool same_layout = epochs[1] == m_bda_sync_epochs[1] && epochs[2] == m_bda_sync_epochs[2];
-	if (full_sync && (epochs != m_bda_sync_epochs || m_buffer_cache.HasKeptPages()) &&
-	    (!same_layout || m_bda_synced_generation != m_bda_generation)) {
-		m_bda_synced_generation = m_bda_generation;
-		for (const auto& [vaddr, size]: m_bda_mapped_since_sync) {
-			m_buffer_cache.ForceSynchronization(vaddr, size);
-		}
-		m_bda_mapped_since_sync.clear();
-		m_buffer_cache.SynchronizeBuffersInRanges(m_mapped_ranges, false);
-		m_bda_sync_epochs = epochs;
 	}
 	m_fault_process_pending = true;
 	m_use_scan_pending      = true;
