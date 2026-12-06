@@ -518,12 +518,14 @@ KYTY_CP_OP_PARSER(CpOpRewind) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0005900);
-	EXIT_NOT_IMPLEMENTED((buffer[0] & ~0x81000000u) != 0);
-
 #if defined(ANYPS5_KYTY)
-	cp.WaitForRewind((buffer[0] & 0x80000000u) != 0, buffer);
+	const auto control = std::atomic_ref<const uint32_t>(buffer[0]).load(std::memory_order_acquire);
+	EXIT_NOT_IMPLEMENTED((control & ~0x81000000u) != 0);
+	cp.WaitForRewind((control & 0x80000000u) != 0, buffer);
 #else
-	cp.WaitForRewind((buffer[0] & 0x80000000u) != 0);
+	const auto control = buffer[0];
+	EXIT_NOT_IMPLEMENTED((control & ~0x81000000u) != 0);
+	cp.WaitForRewind((control & 0x80000000u) != 0);
 #endif
 
 	return 1;

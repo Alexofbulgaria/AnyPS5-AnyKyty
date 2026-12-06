@@ -92,6 +92,7 @@ void ScanFollowsTheStream(RenderContext& renderer, uint64_t code, uint64_t buffe
 	std::memcpy(called, inner.data(), inner.size() * sizeof(uint32_t));
 	std::vector<uint32_t> tail;
 	AppendDispatch(tail, code + 0x200, output + 8);
+	const auto rewindControl = tail.size() + 1;
 	tail.insert(tail.end(), {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0});
 	AppendDispatch(tail, code + 0x300, output + 12);
 	std::memcpy(chained, tail.data(), tail.size() * sizeof(uint32_t));
@@ -122,6 +123,13 @@ void ScanFollowsTheStream(RenderContext& renderer, uint64_t code, uint64_t buffe
 	Require(sink.draws.size() == 1 && result.draws == 1 && sink.draws[0] == 0x123400ull,
 	        "the draw did not see the pixel program set before it");
 
+	chained[rewindControl] = 0x80000000u;
+	shadow.Reset();
+	RecordingSink copied;
+	const auto copied_result = ScanSubmission(commands, shadow, renderer, copied);
+	Require(copied_result.end == SubmitScanEnd::Rewind && copied_result.dispatches == 3,
+	        "the scan followed a valid rewind from a copied indirect buffer");
+
 	const std::vector<uint32_t> unmapped {KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0), 0x1000u, 0x7fu, 16u};
 	RecordingSink nothing;
 	Require(ScanSubmission(unmapped, shadow, renderer, nothing).end == SubmitScanEnd::Unreadable &&
@@ -137,6 +145,43 @@ void ScanFollowsTheStream(RenderContext& renderer, uint64_t code, uint64_t buffe
 	            again.dispatches[0].code == code,
 	        "a scan after an error did not find its dispatch");
 	std::printf("%s: scan found 3 dispatches and 1 draw through a call, a chain and a rewind\n", Name);
+}
+
+void ValidRewindContinuesScan(RenderContext& renderer, uint64_t code, uint64_t output) {
+	CommandProcessor shadow(renderer, 0);
+
+	std::vector<uint32_t> commands {
+	    KYTY_PM4(2, Pm4::IT_REWIND, 0), 0x80000000u,
+	    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_PGM_LO_PS, static_cast<uint32_t>(0x567800ull >> 8u),
+	    KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2,
+	};
+	AppendDispatch(commands, code, output);
+
+	shadow.Reset();
+	RecordingSink sink;
+	const auto    result = ScanSubmission(commands, shadow, renderer, sink);
+	Require(result.end == SubmitScanEnd::Complete, "valid IT_REWIND should not terminate submit scan");
+	Require(sink.draws.size() == 1 && result.draws == 1 && sink.draws[0] == 0x567800ull,
+	        "draw after valid IT_REWIND was not scanned");
+	Require(sink.dispatches.size() == 1 && result.dispatches == 1 && sink.dispatches[0].code == code,
+	        "dispatch after valid IT_REWIND was not scanned");
+
+	const std::vector<uint32_t> mixed {
+	    KYTY_PM4(2, Pm4::IT_REWIND, 0), 0x80000000u,
+	    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_PGM_LO_PS, static_cast<uint32_t>(0x111100ull >> 8u),
+	    KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2,
+	    KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u,
+	    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_PGM_LO_PS, static_cast<uint32_t>(0x222200ull >> 8u),
+	    KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2,
+	};
+	shadow.Reset();
+	RecordingSink stopped;
+	const auto    stopped_result = ScanSubmission(mixed, shadow, renderer, stopped);
+	Require(stopped_result.end == SubmitScanEnd::Rewind,
+	        "unvalidated IT_REWIND after a valid IT_REWIND should still stop scan");
+	Require(stopped.draws.size() == 1 && stopped_result.draws == 1 && stopped.draws[0] == 0x111100ull,
+	        "only draws before the unvalidated IT_REWIND should be scanned");
+	std::printf("%s: valid IT_REWIND continues scan while invalid IT_REWIND still stops\n", Name);
 }
 
 struct CountingSink final: SubmitScanSink {
@@ -259,6 +304,7 @@ void Probe(GraphicContext& graphics) {
 		RenderContext renderer(graphics);
 		renderer.MapMemory(code, 4 * Page);
 		ScanFollowsTheStream(renderer, code, buffers, output);
+		ValidRewindContinuesScan(renderer, code, output);
 		ScanCost(renderer, code, output);
 		TranslatesBeforeTheCommandProcessor(renderer, code, label, output);
 	}

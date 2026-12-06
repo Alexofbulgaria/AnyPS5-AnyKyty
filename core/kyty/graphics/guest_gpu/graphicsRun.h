@@ -61,6 +61,13 @@ public:
 
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
 	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
+	[[nodiscard]] bool ShouldCoalesceFlush(uint64_t tick) noexcept;
+	void NoteFlushEmitted(uint64_t sequence) noexcept {
+		m_latest_flush_sequence.store(sequence, std::memory_order_release);
+	}
+	[[nodiscard]] uint64_t LatestFlushSequence() const noexcept {
+		return m_latest_flush_sequence.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] uint64_t ProgressEpoch() const noexcept { return m_progress_epoch.load(std::memory_order_acquire); }
 	void                   NoteProgress() noexcept { m_progress_epoch.fetch_add(1, std::memory_order_release); }
 	[[nodiscard]] uint64_t LabelCompareSubmits() const noexcept {
@@ -225,6 +232,11 @@ private:
 	uint64_t                        m_table_ticket_next = 0;
 	Common::ProgressCounter         m_executed;
 	std::atomic_uint64_t             m_notify_execution {UINT64_MAX};
+	std::atomic_uint64_t             m_latest_flush_sequence {0};
+	uint64_t                         m_executing_sequence = 0;
+	uint64_t                         m_coalesce_tick      = 0;
+	uint32_t                         m_coalesced_flushes  = 0;
+	int64_t                          m_coalesce_start_ns  = 0;
 	uint64_t                        m_emitted = 0;
 	uint64_t                        m_untracked_guest_write = 0;
 	static constexpr size_t PendingWriteCapacity = 16384;
@@ -260,6 +272,27 @@ private:
 	std::jthread m_thread;
 
 	friend class CommandProcessor;
+	friend class ReadbackExecutorGate;
+};
+
+class ReadbackExecutorGate final {
+public:
+	explicit ReadbackExecutorGate(GuestGpu& gpu) : m_gpu(gpu) {}
+	~ReadbackExecutorGate();
+	KYTY_CLASS_NO_COPY(ReadbackExecutorGate);
+
+	[[nodiscard]] bool Arm(std::chrono::milliseconds hold = {});
+	[[nodiscard]] bool WaitForEntry(std::chrono::milliseconds timeout) const;
+	[[nodiscard]] bool HasExited() const noexcept;
+	void Release() noexcept;
+
+private:
+	friend class GuestGpu;
+	struct State;
+	static void Service(GuestGpu& gpu);
+	static std::atomic<std::shared_ptr<State>> s_armed;
+	GuestGpu& m_gpu;
+	std::shared_ptr<State> m_state;
 };
 }
 
