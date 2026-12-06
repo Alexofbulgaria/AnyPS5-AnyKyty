@@ -1977,7 +1977,10 @@ void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t 
 	Check(static_cast<bool>(pinned_id), "slot barriers: first slot has a bound image");
 	if (pinned_id) {
 		auto& pinned_image = textures.GetImage(pinned_id);
-		pinned_image.LayoutChanged(true, true);
+		const auto shader_read = vk::AccessFlagBits2::eShaderRead;
+		pinned_image.binding.is_target = true;
+		pinned_image.Transit(pinned_image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+		                     std::nullopt, scheduler.Current().Handle());
 		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
 		bool layout_only_consumed = false;
 		{
@@ -1986,7 +1989,15 @@ void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t 
 		}
 		Check(layout_only_consumed,
 		      "slot barriers: Commit consumes handled layout-only heap change without leaving rebind work");
+		Check(!pinned_image.Settled(pinned_image.ReadLayout(), shader_read),
+		      "slot barriers: Commit leaves a bound target in its current layout");
+		pinned_image.binding.is_target = false;
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		Check(pinned_image.Settled(pinned_image.ReadLayout(), shader_read),
+		      "slot barriers: deferred layout change reaches shader-read state after unbinding");
 
+		pinned_image.LayoutChanged(true, true);
 		pinned_image.LayoutChanged(true, false);
 		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
 		bool state_change_kept = false;

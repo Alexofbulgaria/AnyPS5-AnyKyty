@@ -3431,17 +3431,8 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	m_active.clear();
 	Retire();
 	auto& textures = m_context.GetTextureCache();
-	m_changes.clear();
-	{
-		std::scoped_lock lock {Image::heap_mutex};
-		std::swap(m_changes, Image::heap_changes);
-	}
+	TakeChanges();
 	if (!m_changes.empty()) {
-		std::ranges::sort(m_changes, [](const Image::HeapChange& a, const Image::HeapChange& b) {
-			return a.serial != b.serial ? a.serial < b.serial : (!a.layout_only && b.layout_only);
-		});
-		const auto [first, last] = std::ranges::unique(m_changes, {}, &Image::HeapChange::serial);
-		m_changes.erase(first, last);
 		std::vector<Image::HeapChange> keep;
 		std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 			const auto id = CurrentImage(change);
