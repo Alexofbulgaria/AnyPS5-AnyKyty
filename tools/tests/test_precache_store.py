@@ -714,7 +714,6 @@ class SeedTest(unittest.TestCase):
         self.assertIn("no compute-binaries and no nvcache", code)
 
 
-@unittest.skipIf(os.name == "nt", "the store tool needs flock")
 @unittest.skipUnless(libraries_available(), "libzstd and libxxhash are needed")
 class ShareBinariesTest(unittest.TestCase):
     DEVICE = "00000000000000d1"

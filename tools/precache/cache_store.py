@@ -348,7 +348,10 @@ def link_compute_binaries(store, cache):
     if is_link(link):
         if os.path.realpath(link) == os.path.realpath(store.compute_binaries):
             return 0
-        os.remove(link)
+        if os.name == "nt" and stat.S_ISDIR(os.lstat(link).st_mode):
+            os.rmdir(link)
+        else:
+            os.remove(link)
     moved = 0
     if os.path.isdir(link):
         for name in os.listdir(link):
@@ -1076,9 +1079,8 @@ def cmd_share_binaries(args):
     store = Store(args.root)
     os.makedirs(store.shared, exist_ok=True)
     with contextlib.ExitStack() as locks:
-        gc_lock = locks.enter_context(open(store.gc_lock_path, "a"))
         try:
-            fcntl.flock(gc_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locks.enter_context(file_lock(store.gc_lock_path, wait=False))
         except BlockingIOError as error:
             raise SystemExit("[share] another precook or gc holds the binary lock") from error
         locks.enter_context(store.locked())
