@@ -754,9 +754,10 @@ int APS5_VABI sceSystemServiceOpenChallengeActivity(const SystemServiceChallenge
  const int savedErrno = errno;
  std::uint64_t size = 0;
  SystemServiceChallengeActivityParam local{};
- const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) && GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied || local.activityId == nullptr || local.screen > 1) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ if (!copied || local.size != sizeof(local) || local.activityId == nullptr || local.screen > 1) return SYSTEM_SERVICE_ERROR_PARAMETER;
  return SYSTEM_SERVICE_OK;
 }
 
@@ -771,7 +772,8 @@ int APS5_VABI sceSystemServiceOpenTournamentOccurrence(const SystemServiceTourna
  std::uint64_t size = 0;
  SystemServiceTournamentOccurrenceParam local{};
  char first = '\0';
- const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) && GuestCopyIn_nid_no_patch(&local, param, sizeof(local)) &&
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local)) && local.size == sizeof(local) &&
                      local.tournamentId != nullptr && GuestCopyIn_nid_no_patch(&first, local.tournamentId, sizeof(first));
  errno = savedErrno;
  if (!copied || first == '\0') return SYSTEM_SERVICE_ERROR_PARAMETER;
