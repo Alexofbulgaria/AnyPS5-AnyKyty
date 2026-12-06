@@ -2646,6 +2646,8 @@ const char* CheckRefreshableHolesFastPath(GraphicContext& graphics, uint64_t add
 	auto*       mirror = cache.GetGuestMirror();
 	const auto* view   = cache.GetGuestHostView();
 	if (view == nullptr) return "the refreshable-hole fast-path fixture has no guest host view";
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < (FirstSpan + SecondSpan) / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
 	*reinterpret_cast<uint64_t*>(address) = FirstWord;
 	if (!renderer.MapMemory(address, FirstSpan)) return "could not admit the refreshable-hole fast-path fixture";
 	const auto verify = [&]() -> const char* {
