@@ -2332,13 +2332,8 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 	return last;
 }
 
-bool ImageHeap::DiscoveryRangeUnchanged(Discovery& last, bool check_metadata, RangeEpochCache* epoch_cache) {
-	if (last.image_epoch == 0) return false;
-	const auto range_overlaps = [&](const GuestRange& range) {
-		if (range.size == 0) return false;
-		return (last.data.size != 0 && ImageRangeOverlaps(last.data, range)) ||
-		       (check_metadata && last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
-	};
+bool ImageHeap::RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache) {
+	if (!last.sole_image || last.image_epoch == 0) return false;
 	auto& textures = m_context.GetTextureCache();
 	const auto images = textures.ImageSetEpoch();
 	if (images != last.image_epoch) {
@@ -2358,11 +2353,11 @@ bool ImageHeap::DiscoveryRangeUnchanged(Discovery& last, bool check_metadata, Ra
 			}
 			known    = epoch_cache->img_known;
 			overlaps = std::ranges::any_of(m_image_set_changes, [&](const auto& change) {
-				return range_overlaps({change.first, change.second});
+				return ImageRangeOverlaps(last.data, {change.first, change.second});
 			});
 		} else {
 			known = textures.ForEachImageSetChangeSince(last.image_epoch, [&](uint64_t start, uint64_t size) {
-				overlaps |= range_overlaps({start, size});
+				overlaps |= ImageRangeOverlaps(last.data, {start, size});
 			});
 		}
 		if (!known || overlaps) return false;
@@ -2370,11 +2365,7 @@ bool ImageHeap::DiscoveryRangeUnchanged(Discovery& last, bool check_metadata, Ra
 	}
 	const auto mappings = m_context.MappingEpoch();
 	if (mappings != last.mapping_epoch) {
-		if (m_context.UnmappedSince(last.mapping_epoch, last.data.address, last.data.size) ||
-		    (check_metadata && last.metadata.size != 0 &&
-		     m_context.UnmappedSince(last.mapping_epoch, last.metadata.address, last.metadata.size))) {
-			return false;
-		}
+		if (m_context.UnmappedSince(last.mapping_epoch, last.data.address, last.data.size)) return false;
 		last.mapping_epoch = mappings;
 	}
 	const auto backing = LibKernel::Memory::BackingEpoch();
@@ -2394,9 +2385,8 @@ bool ImageHeap::DiscoveryRangeUnchanged(Discovery& last, bool check_metadata, Ra
 			known    = epoch_cache->bak_known;
 			overlaps = std::ranges::any_of(m_cached_backing_changes, [&](const auto& change) {
 				const GuestRange range {change.first, change.second};
-				return range.size != 0 &&
-				       (ImageRangeOverlaps(last.data, range) ||
-				        (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range)));
+				return ImageRangeOverlaps(last.data, range) ||
+				       (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
 			});
 		} else {
 			m_backing_changes.clear();
@@ -2404,9 +2394,8 @@ bool ImageHeap::DiscoveryRangeUnchanged(Discovery& last, bool check_metadata, Ra
 			if (known) {
 				overlaps = std::ranges::any_of(m_backing_changes, [&](const auto& change) {
 					const GuestRange range {change.first, change.second};
-					return range.size != 0 &&
-					       (ImageRangeOverlaps(last.data, range) ||
-					        (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range)));
+					return ImageRangeOverlaps(last.data, range) ||
+					       (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
 				});
 			}
 		}
@@ -2414,11 +2403,6 @@ bool ImageHeap::DiscoveryRangeUnchanged(Discovery& last, bool check_metadata, Ra
 		last.backing_epoch = backing;
 	}
 	return true;
-}
-
-bool ImageHeap::RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache) {
-	if (!last.sole_image) return false;
-	return DiscoveryRangeUnchanged(last, false, epoch_cache);
 }
 
 void ImageHeap::ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept {
@@ -2546,21 +2530,35 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	if (image == nullptr || image->serial != element.serial) return stamp;
 	uint64_t cpu = CpuEpochOf(entry.last);
 	if (!entry.last.sole_image) {
+		if (textures.HasHotPages() || !image->registered || image->depth_id || image->info.IsDepth() ||
+		    image->info.HasStencil() || image->info.data != entry.last.data ||
+		    image->info.metadata.range != entry.last.metadata ||
+		    entry.last.image_epoch != textures.ImageSetEpoch() ||
+		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
+		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+			return {};
+		}
+		const auto sole_backing = [](GuestRange range) {
+			return range.Empty() || LibKernel::Memory::SoleBackingStamp(range.address, range.size, nullptr) ==
+			                            LibKernel::Memory::BackingShare::Sole;
+		};
+		if (!sole_backing(entry.last.data) || !sole_backing(entry.last.metadata)) return {};
 		stamp.aliased = true;
-		bool overflow = false;
+		bool unsupported = false;
 		std::array<GuestRange, MaxStampAliases> alias_data {};
 		std::array<GuestRange, MaxStampAliases> alias_meta {};
 		{
 			Common::ScopedLock lock {textures.m_lock};
-			const auto add_region = [&](const GuestRange& region) {
-				if (overflow || region.size == 0) return;
+			const auto add_region = [&](const GuestRange& region) KYTY_REQUIRES(textures.m_lock) {
+				if (unsupported || region.size == 0) return;
 				textures.ForEachImageInRegion(region.address, region.size, [&](ImageId id, Image& owner) {
-					if (overflow || id == target_image) return;
+					if (unsupported || id == target_image) return;
 					for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 						if (stamp.aliases[i].id == id) return;
 					}
-					if (stamp.alias_count >= MaxStampAliases) {
-						overflow = true;
+					if (stamp.alias_count >= MaxStampAliases || owner.depth_id || owner.info.IsDepth() ||
+					    owner.info.HasStencil()) {
+						unsupported = true;
 						return;
 					}
 					const auto idx = stamp.alias_count++;
@@ -2572,8 +2570,9 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 			add_region(entry.last.data);
 			if (entry.last.metadata.size != 0) add_region(entry.last.metadata);
 		}
-		if (overflow) return {};
+		if (unsupported || stamp.alias_count == 0) return {};
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+			if (!sole_backing(alias_data[i]) || !sole_backing(alias_meta[i])) return {};
 			cpu += CpuEpochOfRanges(buffers, alias_data[i], alias_meta[i]);
 		}
 		std::sort(stamp.aliases.begin(), stamp.aliases.begin() + stamp.alias_count,
@@ -2613,6 +2612,11 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	std::array<GuestRange, MaxStampAliases> alias_data {};
 	std::array<GuestRange, MaxStampAliases> alias_meta {};
 	if (stamp.aliased) {
+		if (entry.last.image_epoch != textures.ImageSetEpoch() ||
+		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
+		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+			return false;
+		}
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 			const auto& alias     = stamp.aliases[i];
 			const auto* alias_img = textures.m_slot_images.try_get(alias.id);
@@ -2623,7 +2627,6 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 			alias_data[i] = alias_img->info.data;
 			alias_meta[i] = alias_img->info.metadata.range;
 		}
-		if (!DiscoveryRangeUnchanged(entry.last, true, epoch_cache)) return false;
 	} else if (!RangeUnchanged(entry.last, epoch_cache)) {
 		return false;
 	}
@@ -2964,8 +2967,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto gc_tick       = textures.m_gc_tick;
 		const bool has_hot       = textures.HasHotPages();
 		if (!m_dcc_watched.empty()) {
-			bool full_scan = m_verify_discovery || has_hot || hot_gen != m_dcc_watched_hot_gen ||
-			                 clear_watch != m_dcc_watched_clear_watch;
+		bool full_scan = m_verify_discovery || has_hot || hot_gen != m_dcc_watched_hot_gen ||
+		                 clear_watch != m_dcc_watched_clear_watch || change != m_dcc_watched_change;
 			if (!full_scan) {
 				full_scan = collect_overlap_changes(
 				    m_dcc_watched_filter, image_epoch, m_dcc_watched_image_epoch, mapping_epoch,
@@ -2981,7 +2984,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					if (!known) full_scan = true;
 				}
 			}
-			if (!full_scan && m_dcc_dirty_ranges.empty() && !m_dcc_watched_dirty && change == m_dcc_watched_change) {
+		if (!full_scan && m_dcc_dirty_ranges.empty() && !m_dcc_watched_dirty) {
 				if (gc_tick != m_dcc_watched_gc_tick) {
 					for (const auto& entry: m_dcc_watched) {
 						textures.GetImage(entry.last.sole_image).tick_accessed_last = gc_tick;
