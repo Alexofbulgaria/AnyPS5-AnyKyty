@@ -2701,6 +2701,8 @@ void SetHeapBudgetCap(const char* mib) {
 
 const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
 	constexpr uint64_t Bytes = 4 * GuestHostView::PageSize;
+	auto*              guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
 	{
 		RenderContext    renderer(graphics);
 		CommandProcessor producer(renderer, 0);
@@ -2730,8 +2732,6 @@ const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
 	auto&       mirror = *cache.GetGuestMirror();
 	const auto* view   = cache.GetGuestHostView();
 	if (view == nullptr || !view->Enabled()) return "the device stopped importing host memory under a lower heap budget";
-	auto* guest = reinterpret_cast<uint32_t*>(address);
-	for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
 	const auto before = view->Totals();
 	const auto check  = [&]() -> const char* {
 		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
