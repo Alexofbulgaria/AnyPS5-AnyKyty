@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 
@@ -55,6 +56,19 @@ class PrecacheSelectionTest(unittest.TestCase):
             ])
             reader = runpy.run_path(str(PRECACHE))['read_recipes']
             self.assertEqual(len(reader(output, None)[compute_hash]), 2)
+
+    def test_translations_wait_for_the_admission_reserve(self):
+        script = runpy.run_path(str(PRECACHE))
+        reserve = script['memory_reserve']
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop('KYTY_ADMISSION_RESERVE_MB', None)
+            self.assertEqual([reserve(total) for total in (8, 16, 32, 64, 128)], [4, 4, 6.4, 12, 12])
+            for setting, expected in (('2048', 2), ('512', 0.5), ('0', 4), ('-1', 4), ('2g', 4), ('', 4)):
+                os.environ['KYTY_ADMISSION_RESERVE_MB'] = setting
+                self.assertEqual(reserve(16), expected, setting)
+        total, available = script['windows_memory' if os.name == 'nt' else 'linux_memory']()
+        self.assertGreater(total, 0)
+        self.assertGreaterEqual(total, available)
 
     def test_generic_draws_preserve_render_signatures(self):
         with tempfile.TemporaryDirectory() as tmp:
