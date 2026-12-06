@@ -23,6 +23,15 @@ std::mutex g_optionsMutex;
 std::unordered_map<int, bool> g_contextAcceptEncodingGzip;
 std::unordered_map<int, HttpOptions> g_objectOptions;
 
+bool EraseHttpHeaders(HttpOptions& options, const std::string& name) {
+    return std::erase_if(options.headers, [&name](const auto& header) {
+        return std::equal(header.first.begin(), header.first.end(), name.begin(), name.end(), [](unsigned char left, unsigned char right) {
+            const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+            return lower(left) == lower(right);
+        });
+    }) != 0;
+}
+
 }
 
 void AddHttpContext(int contextId) {
@@ -83,25 +92,21 @@ std::optional<HttpObjectKind> FindHttpObjectKind(int id) {
     return found->second.kind;
 }
 
-bool AddHttpHeader(int id, std::string name, std::string value) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto found = g_objectOptions.find(id);
-    if (found == g_objectOptions.end()) return false;
-    found->second.headers.emplace_back(std::move(name), std::move(value));
-    return true;
-}
-
-int RemoveHttpHeader(int id, const std::string& name) {
-    const auto same = [&name](const std::pair<std::string, std::string>& header) {
-        return std::equal(header.first.begin(), header.first.end(), name.begin(), name.end(), [](unsigned char left, unsigned char right) {
-            const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
-            return lower(left) == lower(right);
-        });
-    };
+int AddHttpHeader(int id, std::string name, std::optional<std::string> value, bool overwrite) {
     std::lock_guard lock(g_optionsMutex);
     const auto found = g_objectOptions.find(id);
     if (found == g_objectOptions.end()) return ERROR_INVALID_ID;
-    return std::erase_if(found->second.headers, same) != 0 ? 0 : ERROR_HTTP_NOT_FOUND;
+    if (overwrite) EraseHttpHeaders(found->second, name);
+    if (!value) return ERROR_INVALID_VALUE;
+    found->second.headers.emplace_back(std::move(name), std::move(*value));
+    return 0;
+}
+
+int RemoveHttpHeader(int id, const std::string& name) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return ERROR_INVALID_ID;
+    return EraseHttpHeaders(found->second, name) ? 0 : ERROR_HTTP_NOT_FOUND;
 }
 
 bool SetHttpOption(int id, bool HttpOptions::*option, bool enable) {

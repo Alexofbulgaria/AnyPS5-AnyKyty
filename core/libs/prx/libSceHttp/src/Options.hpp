@@ -37,7 +37,7 @@ void AddHttpChild(int id, int parentId, HttpObjectKind kind);
 void RemoveHttpObject(int id);
 std::optional<HttpOptions> FindHttpOptions(int id);
 std::optional<HttpObjectKind> FindHttpObjectKind(int id);
-bool AddHttpHeader(int id, std::string name, std::string value);
+int AddHttpHeader(int id, std::string name, std::optional<std::string> value, bool overwrite);
 int RemoveHttpHeader(int id, const std::string& name);
 bool SetHttpOption(int id, bool HttpOptions::*option, bool enable);
 bool SetHttpCookieEnabled(int id, int enable);

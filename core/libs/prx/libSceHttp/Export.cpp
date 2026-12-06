@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -194,11 +195,12 @@ int APS5_VABI sceHttpAddRequestHeader(int id, const char* name, const char* valu
     if (mode > HeaderAdd) return ERROR_INVALID_VALUE;
     std::string headerName;
     const bool named = name && HttpGuest::CopyText(name, HeaderNameLimit, headerName);
-    if (mode == HeaderOverwrite && named) RemoveHttpHeader(id, headerName);
     if (!FindHttpObjectKind(id)) return ERROR_INVALID_ID;
+    if (!named) return ERROR_INVALID_VALUE;
     std::string headerValue;
-    if (!named || !value || !HttpGuest::CopyText(value, HeaderValueLimit, headerValue)) return ERROR_INVALID_VALUE;
-    return AddHttpHeader(id, std::move(headerName), std::move(headerValue)) ? 0 : ERROR_INVALID_ID;
+    std::optional<std::string> copiedValue;
+    if (value && HttpGuest::CopyText(value, HeaderValueLimit, headerValue)) copiedValue.emplace(std::move(headerValue));
+    return AddHttpHeader(id, std::move(headerName), std::move(copiedValue), mode == HeaderOverwrite);
 }
 
 int APS5_VABI sceHttpAuthCacheFlush(int httpCtxId) {
@@ -280,7 +282,7 @@ int APS5_VABI sceHttpCreateTemplate(int http_ctx_id, const char* user_agent, int
     (void)http_ver;
     (void)is_auto_proxy_conf;
     std::string agent;
-    if (user_agent && !HttpGuest::CopyText(user_agent, std::numeric_limits<std::size_t>::max(), agent)) agent.clear();
+    if (user_agent && !HttpGuest::CopyText(user_agent, HeaderValueLimit, agent)) agent.clear();
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     AddHttpTemplate(id, http_ctx_id, std::move(agent));
     return id;

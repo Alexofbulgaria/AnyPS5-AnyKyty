@@ -389,6 +389,9 @@ void CheckRequestHeaders(int context) {
     const std::string longValue(0x10000, 'v');
     Require(sceHttpAddRequestHeader(request, longName.c_str(), longValue.c_str(), 1) == 0 && CountHeaders(request, longName.substr(0, 0xfff), longValue.substr(0, 0xffff).c_str()) == 1, "a long header was not cut to the module's limits");
     Require(sceHttpRemoveRequestHeader(request, longName.c_str()) == 0, "a long name did not match its stored prefix");
+    const int longAgentTemplate = sceHttpCreateTemplate(context, longValue.c_str(), 2, 0);
+    Require(CountHeaders(longAgentTemplate, "User-Agent", longValue.substr(0, 0xffff).c_str()) == 1, "the initial User-Agent exceeded the header value limit");
+    Require(sceHttpDeleteTemplate(longAgentTemplate) == 0, "delete failed");
     Require(sceHttpDeleteRequest(request) == 0 && sceHttpDeleteConnection(connection) == 0 && sceHttpDeleteTemplate(pattern) == 0, "delete failed");
     Require(sceHttpAddRequestHeader(request, "X", "y", 1) == InvalidId && sceHttpRemoveRequestHeader(pattern, "X") == InvalidId, "a deleted object still took a header");
 }
