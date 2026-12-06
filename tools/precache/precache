@@ -24,7 +24,19 @@ from pathlib import Path
 END_PROGRAM = 0xbf810000
 
 
-def windows_available_memory():
+def memory_reserve(total):
+    setting = os.environ.get('KYTY_ADMISSION_RESERVE_MB', '')
+    if re.fullmatch('[0-9]+', setting) and int(setting) > 0:
+        return int(setting) / 1024
+    return min(max(total / 5, 4), 12)
+
+
+def linux_memory():
+    info = Path('/proc/meminfo').read_text()
+    return [int(re.search(rf'{name}:\s+(\d+)', info)[1]) / 2**20 for name in ('MemTotal', 'MemAvailable')]
+
+
+def windows_memory():
     from ctypes import wintypes
 
     class MemoryStatus(ctypes.Structure):
@@ -38,7 +50,7 @@ def windows_available_memory():
     query.restype = wintypes.BOOL
     if not query(ctypes.byref(status)):
         raise ctypes.WinError(ctypes.get_last_error())
-    return min(status.available_physical, status.available_commit) / 2**30
+    return status.total_physical / 2**30, min(status.available_physical, status.available_commit) / 2**30
 
 
 @contextmanager
@@ -62,7 +74,7 @@ def run_guarded(command, work, log, payload=None, env=None):
             source.write(payload)
             source.seek(0)
         if os.name == 'nt':
-            while windows_available_memory() < 12:
+            while (memory := windows_memory())[1] < memory_reserve(memory[0]):
                 time.sleep(1)
             with subprocess.Popen(command, cwd=work, stdin=source, stdout=log, stderr=subprocess.STDOUT,
                                   env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as proc:
@@ -82,8 +94,8 @@ def run_guarded(command, work, log, payload=None, env=None):
             stopped = False
             try:
                 while proc.poll() is None:
-                    available = int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text())[1]) / 2**20
-                    pause = available < (14 if stopped else 12)
+                    total, available = linux_memory()
+                    pause = available < memory_reserve(total) + (2 if stopped else 0)
                     if stopped != pause:
                         os.killpg(proc.pid, signal.SIGSTOP if pause else signal.SIGCONT)
                         stopped = pause
@@ -628,7 +640,8 @@ def driver(args, binary):
     cache = root / 'driver-cache'
     cache.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('KYTY_', '__GL_SHADER_DISK_CACHE', 'MESA_SHADER_CACHE'))}
-    for key in ('KYTY_NATIVE_RT', 'KYTY_RT_STATS', 'KYTY_RT_ORACLE', 'KYTY_RT_RESULTS', 'KYTY_RT_EMULATION'):
+    for key in ('KYTY_NATIVE_RT', 'KYTY_RT_STATS', 'KYTY_RT_ORACLE', 'KYTY_RT_RESULTS', 'KYTY_RT_EMULATION',
+                'KYTY_ADMISSION_RESERVE_MB'):
         if key in os.environ:
             env[key] = os.environ[key]
     if args.four_job_marker:
