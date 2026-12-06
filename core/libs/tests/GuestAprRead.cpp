@@ -615,6 +615,87 @@ void TestSmallStack(const Fixture& fixture) {
     CloseHandle(thread);
     Require(read.error.empty(), read.error.c_str());
 }
+
+std::uintptr_t watchedPage = 0;
+std::atomic<int> watchedFaults{0};
+
+LONG CALLBACK SeeGuardFault(EXCEPTION_POINTERS* exception) {
+    const auto& record = *exception->ExceptionRecord;
+    if (record.ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || record.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    if ((static_cast<std::uintptr_t>(record.ExceptionInformation[1]) & ~std::uintptr_t{0xFFF}) != watchedPage) return EXCEPTION_CONTINUE_SEARCH;
+    if (record.ExceptionInformation[0] == 1) watchedFaults.fetch_add(1);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+LONG CALLBACK DisarmOnWrite(EXCEPTION_POINTERS* exception) {
+    const auto& record = *exception->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    if ((static_cast<std::uintptr_t>(record.ExceptionInformation[1]) & ~std::uintptr_t{0xFFF}) != watchedPage) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD previous = 0;
+    if (VirtualProtect(reinterpret_cast<void*>(watchedPage), 0x1000, PAGE_READWRITE, &previous) == 0) return EXCEPTION_CONTINUE_SEARCH;
+    watchedFaults.fetch_add(1);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+class WatchedPage {
+public:
+    WatchedPage(std::uint8_t* page, DWORD protection, PVECTORED_EXCEPTION_HANDLER handler) : page(page) {
+        watchedPage = reinterpret_cast<std::uintptr_t>(page);
+        watchedFaults = 0;
+        Require(VirtualProtect(page, 0x1000, protection, &previous) != 0, "cannot protect the watched destination page");
+        this->handler = AddVectoredExceptionHandler(1, handler);
+        Require(this->handler != nullptr, "cannot install the watched page handler");
+    }
+
+    ~WatchedPage() {
+        RemoveVectoredExceptionHandler(handler);
+        DWORD ignored = 0;
+        VirtualProtect(page, 0x1000, previous, &ignored);
+        watchedPage = 0;
+    }
+
+    static DWORD Protection(const std::uint8_t* page) {
+        MEMORY_BASIC_INFORMATION memory{};
+        Require(VirtualQuery(page, &memory, sizeof(memory)) == sizeof(memory), "cannot query the watched destination page");
+        return memory.Protect;
+    }
+
+private:
+    std::uint8_t* page = nullptr;
+    DWORD previous = 0;
+    void* handler = nullptr;
+};
+
+void TestGuardPage(const Fixture& fixture) {
+    auto* storage = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(storage != nullptr, "cannot allocate the guarded destination");
+    std::string error;
+    int faults = 0;
+    DWORD after = 0;
+    try {
+        const WatchedPage guard(storage + 0x1000, PAGE_READWRITE | PAGE_GUARD, SeeGuardFault);
+        CheckRead(fixture, storage + 17, 0x2000, 7);
+        faults = watchedFaults.load();
+        after = WatchedPage::Protection(storage + 0x1000);
+    } catch (const std::exception& failure) {
+        error = failure.what();
+    }
+    VirtualFree(storage, 0, MEM_RELEASE);
+    Require(error.empty(), error.c_str());
+    Require(faults == 1, "APR wrote a guarded destination page without the guard fault a user-mode store raises");
+    Require((after & PAGE_GUARD) == 0, "the guard of the destination page survived the APR write");
+}
+
+void TestArmedPage(const Fixture& fixture) {
+    const DirectBuffer storage;
+    int faults = 0;
+    {
+        const WatchedPage armed(storage.Data() + 0x3000, PAGE_READONLY, DisarmOnWrite);
+        CheckRead(fixture, storage.Data() + 17, 65537, 7);
+        faults = watchedFaults.load();
+    }
+    Require(faults == 1, "APR wrote a write-tracked guest page without the fault the tracker needs");
+}
 #endif
 
 Apr::CompactReadFileGatherCommand MakeCompactGather(std::uint64_t offset, std::uint32_t bytes) {
@@ -824,7 +905,7 @@ std::uint64_t NextRng(std::uint64_t& state) {
     return z ^ (z >> 31u);
 }
 
-void RunBenchmark(const char* targetFile, std::size_t readSize, std::size_t readsPerBuffer, std::size_t bufferCount, std::uint64_t seed) {
+void RunBenchmark(const char* targetFile, std::size_t readSize, std::size_t readsPerBuffer, std::size_t bufferCount, std::uint64_t seed, std::size_t viewBytes) {
     Require(readSize != 0 && readsPerBuffer != 0 && bufferCount != 0, "invalid APR benchmark arguments");
     const std::filesystem::path hostFile(targetFile);
     const std::filesystem::path parentDir = hostFile.has_parent_path() ? hostFile.parent_path() : std::filesystem::current_path();
@@ -841,25 +922,45 @@ void RunBenchmark(const char* targetFile, std::size_t readSize, std::size_t read
     Require(fileSize >= readSize, "APR bench target file is smaller than readSize");
 
     const std::size_t alignedStride = ((readSize + 4095u) / 4096u) * 4096u;
-    const std::size_t mapBytes = ((readsPerBuffer * alignedStride + 0x3FFFull) / 0x4000ull) * 0x4000ull;
+    const std::size_t stripe = std::max(alignedStride, viewBytes / readsPerBuffer / 4096u * 4096u);
+    const std::size_t mapBytes = ((readsPerBuffer * stripe + 0x3FFFull) / 0x4000ull) * 0x4000ull;
     const AllocatedDirectBuffer dest(mapBytes);
     std::memset(dest.Data(), 0, mapBytes);
 
     const std::uint64_t pageCount = (fileSize - readSize) / 4096ull + 1ull;
+    const std::uint64_t placements = (stripe - alignedStride) / 4096u + 1u;
     std::uint64_t rng = seed;
     std::vector<std::vector<std::uint8_t>> commandStorage(bufferCount);
+    std::vector<std::vector<std::uint8_t*>> slots(bufferCount);
     std::vector<Apr::CommandBufferObject> commandBuffers(bufferCount);
     for (std::size_t b = 0; b < bufferCount; ++b) {
         auto& cmds = commandStorage[b];
         cmds.reserve(readsPerBuffer * sizeof(Apr::ReadFileCommand));
         for (std::size_t r = 0; r < readsPerBuffer; ++r) {
             const std::uint64_t offset = (NextRng(rng) % pageCount) * 4096ull;
-            std::uint8_t* slot = dest.Data() + r * alignedStride;
+            std::uint8_t* slot = dest.Data() + r * stripe + (placements > 1 ? NextRng(rng) % placements * 4096u : 0u);
+            slots[b].push_back(slot);
             Append(cmds, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fileId, 0, reinterpret_cast<std::uint64_t>(slot), readSize, offset});
         }
         const auto cmdBytes = static_cast<std::uint32_t>(cmds.size());
         commandBuffers[b] = Apr::CommandBufferObject{Apr::BufferType::Generic, 0, cmdBytes, static_cast<std::uint32_t>(readsPerBuffer), cmdBytes, cmds.data()};
     }
+
+#ifdef _WIN32
+    std::uint64_t queries = 0;
+    const auto queryStart = std::chrono::steady_clock::now();
+    for (const auto& buffer : slots) {
+        for (const auto* slot : buffer) {
+            const auto end = reinterpret_cast<std::uintptr_t>(slot) + readSize;
+            for (auto current = reinterpret_cast<std::uintptr_t>(slot); current < end; ++queries) {
+                MEMORY_BASIC_INFORMATION memory{};
+                Require(VirtualQuery(reinterpret_cast<const void*>(current), &memory, sizeof(memory)) == sizeof(memory), "APR bench cannot query a destination");
+                current = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+            }
+        }
+    }
+    const auto queryNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - queryStart).count();
+#endif
 
     std::uint64_t digest = 14695981039346656037ull;
     std::uint64_t totalNs = 0;
@@ -870,8 +971,7 @@ void RunBenchmark(const char* targetFile, std::size_t readSize, std::size_t read
         Require(sceKernelAprWaitCommandBuffer(id) == 0, "APR bench read failed");
         const auto t1 = std::chrono::steady_clock::now();
         totalNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-        for (std::size_t r = 0; r < readsPerBuffer; ++r) {
-            const std::uint8_t* slot = dest.Data() + r * alignedStride;
+        for (const auto* slot : slots[b]) {
             for (std::size_t i = 0; i < readSize; ++i) {
                 digest ^= slot[i];
                 digest *= 1099511628211ull;
@@ -882,21 +982,27 @@ void RunBenchmark(const char* targetFile, std::size_t readSize, std::size_t read
     const double elapsedSec = totalNs > 0 ? static_cast<double>(totalNs) / 1e9 : 1e-9;
     const std::uint64_t totalReads = static_cast<std::uint64_t>(bufferCount) * readsPerBuffer;
     const double totalMb = static_cast<double>(totalReads * readSize) / (1024.0 * 1024.0);
-    std::printf("APR bench: readSize=%zu readsPerBuffer=%zu buffers=%zu totalReads=%llu elapsedMs=%.2f readsPerSec=%.1f mbPerSec=%.2f digest=0x%016llx\n",
-        readSize, readsPerBuffer, bufferCount,
+    std::printf("APR bench: readSize=%zu readsPerBuffer=%zu buffers=%zu viewBytes=%zu totalReads=%llu elapsedMs=%.2f readsPerSec=%.1f mbPerSec=%.2f digest=0x%016llx\n",
+        readSize, readsPerBuffer, bufferCount, mapBytes,
         static_cast<unsigned long long>(totalReads),
         elapsedSec * 1000.0,
         static_cast<double>(totalReads) / elapsedSec,
         totalMb / elapsedSec,
         static_cast<unsigned long long>(digest));
+#ifdef _WIN32
+    std::printf("APR bench destination queries: queries=%llu queryMs=%.2f queryUsPerRead=%.2f\n",
+        static_cast<unsigned long long>(queries),
+        static_cast<double>(queryNs) / 1e6,
+        static_cast<double>(queryNs) / 1e3 / static_cast<double>(totalReads));
+#endif
 }
 
 }
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 7 && std::string(argv[1]) == "bench") {
-            RunBenchmark(argv[2], std::stoull(argv[3]), std::stoull(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]));
+        if ((argc == 7 || argc == 8) && std::string(argv[1]) == "bench") {
+            RunBenchmark(argv[2], std::stoull(argv[3]), std::stoull(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]), argc == 8 ? std::stoull(argv[7]) << 20u : 0u);
             return 0;
         }
         Require(argc == 2, "expected host, direct, eof, errors, streams, resolve, fault or stack");
@@ -933,6 +1039,10 @@ int main(int argc, char** argv) {
             Require(committedPages > 2, "APR did not exercise demand-committed destination pages");
         } else if (mode == "stack") {
             TestSmallStack(fixture);
+        } else if (mode == "guard") {
+            TestGuardPage(fixture);
+        } else if (mode == "armed") {
+            TestArmedPage(fixture);
         } else if (mode == "longeof") {
             TestLongEof();
 #endif
