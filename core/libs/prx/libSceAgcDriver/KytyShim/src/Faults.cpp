@@ -291,6 +291,7 @@ bool HandleHostFault(void* exceptionPointers) {
 
 void InstallFaultChain() {
     TraceBulkStores();
+    GuestArena::GuestArenaSetHostWriteHold_nid_no_patch(&Libs::LibKernel::Memory::Shim::HoldHostWrite, &Libs::LibKernel::Memory::Shim::ReleaseHostWrite);
     GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&PrepareHostWrite);
     GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(&HandleHostFault);
     g_single_step_ready.store(true, std::memory_order_release);
@@ -300,6 +301,7 @@ void RemoveFaultChain() {
     g_single_step_ready.store(false, std::memory_order_release);
     GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHold_nid_no_patch(nullptr, nullptr);
 }
 #else
 bool HandleHostFault(int signal, siginfo_t* info, void* native) {

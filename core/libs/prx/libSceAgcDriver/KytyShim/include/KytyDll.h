@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define KYTY_DLL_ABI_VERSION 8u
+#define KYTY_DLL_ABI_VERSION 9u
 #define KYTY_DLL_CREATE_SYMBOL "KytyDllCreate"
 #define KYTY_DLL_FILE_NAME L"kyty_gpu.prx"
 
@@ -136,6 +136,7 @@ typedef struct KytyDllHost {
     void (*guest_arena_set_gpu_fault_handler)(bool (*handler)(void* exception_pointers));
     void (*guest_arena_set_host_write_filter)(bool (*filter)(uintptr_t address, size_t bytes));
     void (*guest_arena_set_host_write_preparer)(bool (*prepare)(uintptr_t address, size_t bytes));
+    void (*guest_arena_set_host_write_hold)(void (*hold)(uintptr_t address, size_t bytes), bool (*release)(uintptr_t address, size_t bytes));
     void (*guest_page_table_usage)(uint64_t granularity, uint64_t* cpu_entries, uint64_t* gpu_entries);
     void* (*guest_allocations_begin)(void);
     void (*guest_allocations_add)(void* mutation, void* pointer, size_t bytes, bool readable, bool writable, bool gpu);
