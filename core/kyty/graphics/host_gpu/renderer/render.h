@@ -707,16 +707,19 @@ private:
 		uint64_t                 reach_size    = 0;
 		uint64_t                 gpu_epoch     = 0;
 		uint64_t                 cpu_epoch     = 0;
+		uint32_t                 generation    = 0;
 		uint32_t                 flags         = 0;
 		uint32_t                 offset        = 0;
 		vk::DescriptorBufferInfo view;
 	};
-	static constexpr size_t                           ComputeBufferViewSets = 32;
+	static constexpr size_t                           ComputeBufferViewSets = 256;
 	std::array<std::array<ComputeBufferView, 2>, ComputeBufferViewSets> m_compute_buffer_views {};
 	std::array<uint8_t, ComputeBufferViewSets>        m_compute_buffer_view_way {};
-	uint64_t                                          m_compute_buffer_view_tick    = UINT64_MAX;
-	uint64_t                                          m_compute_buffer_view_mapping = 0;
-	uint64_t                                          m_compute_buffer_view_backing = 0;
+	uint64_t                                          m_compute_buffer_view_frame        = UINT64_MAX;
+	uint64_t                                          m_compute_buffer_view_mapping      = 0;
+	uint64_t                                          m_compute_buffer_view_backing      = 0;
+	uint64_t                                          m_compute_buffer_view_registration = 0;
+	uint32_t                                          m_compute_buffer_view_gen          = 0;
 	struct DrawStreamRead {
 		uint64_t address = 0;
 		uint64_t size    = 0;
@@ -1097,9 +1100,10 @@ private:
 	std::unique_ptr<ThinDispatches, void (*)(ThinDispatches*)> m_thin {nullptr, nullptr};
 	ThinDispatches& OwnThin();
 	void CacheComputeDmaBases(const ShaderStageRuntime& stage);
-	void RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
-	                                const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
-	                                uint64_t shader_hash, vk::Buffer& dispatch_buffer, uint64_t& dispatch_offset);
+	[[nodiscard]] bool RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
+	                                              const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
+	                                              uint64_t shader_hash, vk::Buffer& dispatch_buffer,
+	                                              uint64_t& dispatch_offset);
 	[[nodiscard]] bool TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
 	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
 	                                   uint64_t args_addr = 0, bool cpu_args = false,

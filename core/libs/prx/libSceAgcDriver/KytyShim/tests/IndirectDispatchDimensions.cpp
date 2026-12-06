@@ -171,20 +171,38 @@ void Probe(GraphicContext& graphics) {
 	const auto sentinel_code = code;
 	const auto dimensions_code = code + 0x100;
 	const auto counter_code = code + 0x200;
+	const auto clamp_code = code + 0x300;
 	const auto args = code + Page;
 	const auto output = code + 2 * Page;
+	const auto max_y = graphics.GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount[1];
+	const uint32_t over_y = max_y < UINT32_MAX ? max_y + 1u : max_y;
+	const std::array<uint32_t, 10> clamp_shader {
+	    0x7e0002ffu, 0u, 0xe0700000u, 0x80000000u,
+	    0x7e0002ffu, over_y, 0xe0700004u, 0x80000000u,
+	    0x7e0002ffu, 1u,
+	};
+	const std::array<uint32_t, 13> clamp_full_shader {
+	    clamp_shader[0], clamp_shader[1], clamp_shader[2], clamp_shader[3],
+	    clamp_shader[4], clamp_shader[5], clamp_shader[6], clamp_shader[7],
+	    clamp_shader[8], clamp_shader[9], 0xe0700008u, 0x80000000u,
+	    0xbf810000u,
+	};
 	std::memcpy(reinterpret_cast<void*>(sentinel_code), SentinelShader.data(),
 	            SentinelShader.size() * sizeof(uint32_t));
 	std::memcpy(reinterpret_cast<void*>(dimensions_code), DimensionsShader.data(),
 	            DimensionsShader.size() * sizeof(uint32_t));
 	std::memcpy(reinterpret_cast<void*>(counter_code), CounterShader.data(),
 	            CounterShader.size() * sizeof(uint32_t));
+	std::memcpy(reinterpret_cast<void*>(clamp_code), clamp_full_shader.data(),
+	            clamp_full_shader.size() * sizeof(uint32_t));
 	ShaderMapUserData(sentinel_code, {.type = Prospero::ShaderBinaryType::kCs,
 	                                 .code_size_bytes = static_cast<uint32_t>(SentinelShader.size() * sizeof(uint32_t))});
 	ShaderMapUserData(dimensions_code, {.type = Prospero::ShaderBinaryType::kCs,
 	                                   .code_size_bytes = static_cast<uint32_t>(DimensionsShader.size() * sizeof(uint32_t))});
 	ShaderMapUserData(counter_code, {.type = Prospero::ShaderBinaryType::kCs,
 	                                .code_size_bytes = static_cast<uint32_t>(CounterShader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(clamp_code, {.type = Prospero::ShaderBinaryType::kCs,
+	                              .code_size_bytes = static_cast<uint32_t>(clamp_full_shader.size() * sizeof(uint32_t))});
 	const uint32_t zero = 0;
 	Libs::LibKernel::Memory::WriteBacking(output, &zero, sizeof(zero));
 	{
@@ -245,9 +263,23 @@ void Probe(GraphicContext& graphics) {
 		Complete(scheduler);
 		const auto gpu_count = ReadCounter(cache, output);
 		Require(gpu_count == 19, "GPU-written dimensions produced the wrong count");
-		std::printf("CPU dispatch readbacks %llu -> %llu; counter direct 1, CPU %u, zero 7, GPU %u\n",
+		const auto batch_tick = scheduler.CurrentTick();
+		Dispatch(processor, dimensions_code, args, sizeof(cpu_dimensions));
+		Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
+		if (max_y < UINT32_MAX) {
+			Dispatch(processor, clamp_code, args, sizeof(cpu_dimensions));
+			Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
+		}
+		Dispatch(processor, dimensions_code, args, sizeof(cpu_dimensions));
+		Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
+		Require(scheduler.CurrentTick() == batch_tick, "batched indirect dispatches crossed a submission tick");
+		Complete(scheduler);
+		scheduler.PopPendingOperations();
+		const auto batched_count = ReadCounter(cache, output);
+		Require(batched_count == 43, "batched same-tick GPU indirect dispatches produced the wrong count");
+		std::printf("CPU dispatch readbacks %llu -> %llu; counter direct 1, CPU %u, zero 7, GPU %u, batched %u\n",
 		            static_cast<unsigned long long>(readbacks_before),
-		            static_cast<unsigned long long>(readbacks_after), cpu_count, gpu_count);
+		            static_cast<unsigned long long>(readbacks_after), cpu_count, gpu_count, batched_count);
 	}
 	Require(sceKernelMunmap(code, 3 * Page) == 0, "could not unmap synthetic guest memory");
 }
