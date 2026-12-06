@@ -707,16 +707,19 @@ private:
 		uint64_t                 reach_size    = 0;
 		uint64_t                 gpu_epoch     = 0;
 		uint64_t                 cpu_epoch     = 0;
+		uint32_t                 generation    = 0;
 		uint32_t                 flags         = 0;
 		uint32_t                 offset        = 0;
 		vk::DescriptorBufferInfo view;
 	};
-	static constexpr size_t                           ComputeBufferViewSets = 32;
+	static constexpr size_t                           ComputeBufferViewSets = 256;
 	std::array<std::array<ComputeBufferView, 2>, ComputeBufferViewSets> m_compute_buffer_views {};
 	std::array<uint8_t, ComputeBufferViewSets>        m_compute_buffer_view_way {};
-	uint64_t                                          m_compute_buffer_view_tick    = UINT64_MAX;
-	uint64_t                                          m_compute_buffer_view_mapping = 0;
-	uint64_t                                          m_compute_buffer_view_backing = 0;
+	uint64_t                                          m_compute_buffer_view_frame        = UINT64_MAX;
+	uint64_t                                          m_compute_buffer_view_mapping      = 0;
+	uint64_t                                          m_compute_buffer_view_backing      = 0;
+	uint64_t                                          m_compute_buffer_view_registration = 0;
+	uint32_t                                          m_compute_buffer_view_gen          = 0;
 	struct DrawStreamRead {
 		uint64_t address = 0;
 		uint64_t size    = 0;
