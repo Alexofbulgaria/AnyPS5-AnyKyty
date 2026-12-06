@@ -236,7 +236,7 @@ def inventory(args, binary):
         if not args.assets.is_dir():
             print(f'precache: assets directory not found: {args.assets}', file=sys.stderr)
             return 66
-        resolved_assets = args.assets.resolve(strict=True)
+        resolved_assets = Path(os.path.abspath(args.assets)) if os.name == 'nt' else args.assets.resolve(strict=True)
         symlinks, suggestion = find_assets_symlinks(resolved_assets)
         if symlinks:
             hint = f' (for example {suggestion})' if suggestion is not None else ''
