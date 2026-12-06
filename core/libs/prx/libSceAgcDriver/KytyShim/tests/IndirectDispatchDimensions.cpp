@@ -263,6 +263,7 @@ void Probe(GraphicContext& graphics) {
 		Complete(scheduler);
 		const auto gpu_count = ReadCounter(cache, output);
 		Require(gpu_count == 19, "GPU-written dimensions produced the wrong count");
+		const auto batch_tick = scheduler.CurrentTick();
 		Dispatch(processor, dimensions_code, args, sizeof(cpu_dimensions));
 		Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
 		if (max_y < UINT32_MAX) {
@@ -271,6 +272,7 @@ void Probe(GraphicContext& graphics) {
 		}
 		Dispatch(processor, dimensions_code, args, sizeof(cpu_dimensions));
 		Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
+		Require(scheduler.CurrentTick() == batch_tick, "batched indirect dispatches crossed a submission tick");
 		Complete(scheduler);
 		scheduler.PopPendingOperations();
 		const auto batched_count = ReadCounter(cache, output);

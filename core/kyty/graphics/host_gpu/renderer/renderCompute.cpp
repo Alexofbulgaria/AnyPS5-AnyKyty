@@ -927,13 +927,14 @@ struct IndirectThreadClamps {
 		if (entries.empty()) {
 			return;
 		}
-		uint32_t min_slot = Slots;
-		uint32_t max_slot = 0;
-		for (const auto& entry: entries) {
-			min_slot = std::min(min_slot, entry.slot);
-			max_slot = std::max(max_slot, entry.slot);
+		for (size_t first = 0; first < entries.size();) {
+			size_t end = first + 1;
+			while (end < entries.size() && entries[end].slot == entries[end - 1].slot + 1u) {
+				++end;
+			}
+			buffer.Invalidate(entries[first].slot * stride, (end - first) * stride);
+			first = end;
 		}
-		buffer.Invalidate(min_slot * stride, (max_slot - min_slot + 1) * stride);
 		const auto* mapped = buffer.Mapped().data();
 		for (const auto& entry: entries) {
 			uint32_t clamped = 0;
@@ -1051,10 +1052,10 @@ struct IndirectThreadPass {
 		vk::MemoryBarrier after {};
 		after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
-		                      vk::AccessFlagBits::eUniformRead;
+		                      vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eHostRead;
 		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 		                          vk::PipelineStageFlagBits::eDrawIndirect |
-		                              vk::PipelineStageFlagBits::eComputeShader,
+		                              vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eHost,
 		                          {}, 1, &after, 0, nullptr, 0, nullptr);
 		if (schedule_drain) {
 			scheduler.DeferHostOperation([clamps = clamps, tick] { clamps->FinishTick(tick); });
