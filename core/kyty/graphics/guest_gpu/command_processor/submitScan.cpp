@@ -24,6 +24,7 @@ public:
 
 	void Walk(std::span<const uint32_t> commands, uint32_t depth) {
 		std::vector<uint32_t> chained;
+		bool copied = depth != 0;
 		for (size_t position = 0; position < commands.size() && Running();) {
 			const uint32_t header = commands[position];
 			if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
@@ -48,11 +49,12 @@ public:
 			const uint32_t opcode = (header >> 8u) & 0xffu;
 			position += length;
 			if (opcode == Pm4::IT_REWIND) {
-				if (body.empty() || (body[0] & 0x80000000u) == 0u) {
+				if (copied || body.size() != 1 ||
+				    (std::atomic_ref<const uint32_t>(body[0]).load(std::memory_order_acquire) & ~0x01000000u) !=
+				        0x80000000u) {
 					Stop(SubmitScanEnd::Rewind);
 					return;
 				}
-				std::atomic_thread_fence(std::memory_order_acquire);
 				continue;
 			}
 			if (opcode != Pm4::IT_INDIRECT_BUFFER) {
@@ -65,6 +67,7 @@ public:
 				}
 				commands = Buffer(body.subspan(7), chained);
 				position = 0;
+				copied = true;
 				continue;
 			}
 			if (body.size() != 3) {
@@ -74,6 +77,7 @@ public:
 			if ((body[2] & (1u << 20u)) != 0) {
 				commands = Buffer(body, chained);
 				position = 0;
+				copied = true;
 			} else if (depth < MaxDepth) {
 				WalkIndirect(body, depth + 1);
 			}

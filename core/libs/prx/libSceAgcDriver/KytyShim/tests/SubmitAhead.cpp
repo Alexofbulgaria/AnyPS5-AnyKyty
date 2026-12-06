@@ -92,6 +92,7 @@ void ScanFollowsTheStream(RenderContext& renderer, uint64_t code, uint64_t buffe
 	std::memcpy(called, inner.data(), inner.size() * sizeof(uint32_t));
 	std::vector<uint32_t> tail;
 	AppendDispatch(tail, code + 0x200, output + 8);
+	const auto rewindControl = tail.size() + 1;
 	tail.insert(tail.end(), {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0});
 	AppendDispatch(tail, code + 0x300, output + 12);
 	std::memcpy(chained, tail.data(), tail.size() * sizeof(uint32_t));
@@ -121,6 +122,13 @@ void ScanFollowsTheStream(RenderContext& renderer, uint64_t code, uint64_t buffe
 	}
 	Require(sink.draws.size() == 1 && result.draws == 1 && sink.draws[0] == 0x123400ull,
 	        "the draw did not see the pixel program set before it");
+
+	chained[rewindControl] = 0x80000000u;
+	shadow.Reset();
+	RecordingSink copied;
+	const auto copied_result = ScanSubmission(commands, shadow, renderer, copied);
+	Require(copied_result.end == SubmitScanEnd::Rewind && copied_result.dispatches == 3,
+	        "the scan followed a valid rewind from a copied indirect buffer");
 
 	const std::vector<uint32_t> unmapped {KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0), 0x1000u, 0x7fu, 16u};
 	RecordingSink nothing;
