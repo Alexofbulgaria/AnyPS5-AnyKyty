@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <string_view>
@@ -53,6 +54,31 @@ uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bit
 	return UINT32_MAX;
 }
 
+uint64_t HeapBudgetCap() {
+	const char* value = std::getenv("KYTY_HOST_IMPORT_BUDGET_MB");
+	if (value == nullptr || value[0] == '\0') return UINT64_MAX;
+	const std::string_view text(value);
+	uint64_t               mib = 0;
+	const auto [end, error]    = std::from_chars(text.data(), text.data() + text.size(), mib, 10);
+	if (error != std::errc() || end != text.data() + text.size() || mib == 0 || mib > (UINT64_MAX >> 20u)) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-host-view] KYTY_HOST_IMPORT_BUDGET_MB: '{}' is not a positive number of MiB; the driver budget applies\n", value));
+		return UINT64_MAX;
+	}
+	return mib << 20u;
+}
+
+bool WindowsViewImports() noexcept {
+#ifdef _WIN32
+#ifndef ANYPS5_KYTY_DLL
+	if (LibKernel::Memory::WindowsSparseDirectShadowEnabled()) return false;
+#endif
+	return true;
+#else
+	return false;
+#endif
+}
+
 }
 
 bool HostImportAuditEnabled() noexcept {
@@ -66,7 +92,7 @@ bool HostImportAuditEnabled() noexcept {
 GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& scheduler, StreamBuffer& staging, uint64_t base,
                              uint64_t size)
     : m_graphics(graphics), m_scheduler(scheduler), m_staging(staging), m_base(base), m_size(size),
-      m_alignment(graphics.host_pointer_alignment) {
+      m_alignment(graphics.host_pointer_alignment), m_heap_budget_cap(HeapBudgetCap()) {
 	if (size == 0) return;
 	m_chunks.resize((size + (uint64_t {1} << ChunkBits) - 1) >> ChunkBits);
 	m_root = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, TableUsage,
@@ -136,9 +162,12 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 		m_arrivals.clear();
 		m_arrived.store(false, std::memory_order_release);
 		m_holes.clear();
+		m_has_holes.store(false, std::memory_order_release);
+		m_has_refreshable_holes.store(false, std::memory_order_release);
 		doomed.reserve(doomed.size() + m_imports.size());
 		for (auto& [guest, import]: m_imports) doomed.push_back(import);
 		m_imports.clear();
+		m_covered.Clear();
 		for (auto& [tick, import]: m_retired) doomed.push_back(import);
 		m_retired.clear();
 		m_retired_bytes = 0;
@@ -203,7 +232,7 @@ bool GuestHostView::Overlaps(uint64_t vaddr, uint64_t size) const {
 
 void GuestHostView::HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const {
 	holes.clear();
-	if (size == 0 || UINT64_MAX - vaddr < size) return;
+	if (size == 0 || UINT64_MAX - vaddr < size || !HasHoles()) return;
 	const auto      end  = vaddr + size;
 	std::lock_guard lock(m_mutex);
 	auto            at   = m_holes.upper_bound(vaddr);
@@ -223,10 +252,6 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 			into.epoch         = UINT64_MAX;
 		}
 	};
-	if (!holes.empty()) {
-		m_holes_version++;
-		m_generation.fetch_add(1, std::memory_order_release);
-	}
 	for (const auto& run: holes) {
 		if (run.guest >= run.end) continue;
 		auto guest = run.guest;
@@ -258,16 +283,21 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 		}
 		m_holes.emplace(guest, hole);
 	}
+	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
+	m_has_refreshable_holes.store(
+	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
+	    std::memory_order_release);
+	if (!holes.empty()) {
+		m_holes_version++;
+		m_generation.fetch_add(1, std::memory_order_release);
+	}
 }
 
 void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 	auto at = m_holes.upper_bound(begin);
 	if (at != m_holes.begin() && std::prev(at)->second.end > begin) --at;
 	std::vector<std::pair<uint64_t, Hole>> kept;
-	if (at != m_holes.end() && at->first < end) {
-		m_holes_version++;
-		m_generation.fetch_add(1, std::memory_order_release);
-	}
+	const bool                             changed = at != m_holes.end() && at->first < end;
 	while (at != m_holes.end() && at->first < end) {
 		const auto guest = at->first;
 		const auto hole  = at->second;
@@ -290,6 +320,14 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 		at = m_holes.erase(at);
 	}
 	for (const auto& [guest, hole]: kept) m_holes.emplace(guest, hole);
+	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
+	m_has_refreshable_holes.store(
+	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
+	    std::memory_order_release);
+	if (changed) {
+		m_holes_version++;
+		m_generation.fetch_add(1, std::memory_order_release);
+	}
 }
 
 void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
@@ -303,7 +341,54 @@ void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 	    guest, bytes, why));
 }
 
+uint64_t GuestHostView::Share(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import) {
+	std::lock_guard lock(m_hosted_mutex);
+	const auto      next = m_shareable.upper_bound(host);
+	if (next != m_shareable.begin()) {
+		auto&       hosted     = m_hosted.at(std::prev(next)->second);
+		const auto& allocation = hosted.allocation;
+		if (host < allocation.host + allocation.bytes) {
+			const auto offset = static_cast<uint64_t>(host - allocation.host);
+			import.buffer     = allocation.buffer;
+			import.memory     = allocation.memory;
+			import.address    = allocation.address + offset;
+			import.offset     = offset;
+			import.guest      = guest;
+			import.host       = host;
+			import.bytes      = std::min(bytes, allocation.bytes - offset);
+			hosted.users++;
+			return import.bytes;
+		}
+	}
+	return next == m_shareable.end() ? bytes : std::min(bytes, static_cast<uint64_t>(next->first - host));
+}
+
+void GuestHostView::Seal(const Imported& import) {
+	if (!import.memory) return;
+	std::lock_guard lock(m_hosted_mutex);
+	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
+	if (found == m_hosted.end()) return;
+	const auto at = m_shareable.find(found->second.allocation.host);
+	if (at != m_shareable.end() && at->second == found->first) m_shareable.erase(at);
+}
+
+bool GuestHostView::Unshare(Imported& import) {
+	if (!import.memory) return true;
+	Seal(import);
+	std::lock_guard lock(m_hosted_mutex);
+	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
+	if (found == m_hosted.end()) return true;
+	if (--found->second.users != 0) return false;
+	import = found->second.allocation;
+	m_hosted.erase(found);
+	return true;
+}
+
 void GuestHostView::Destroy(Imported& import) {
+	if (!Unshare(import)) {
+		import = {};
+		return;
+	}
 	if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
 	if (import.memory) {
 		m_graphics.device.freeMemory(import.memory);
@@ -393,6 +478,11 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 		                          : "the buffer does not fit the size of its host pages");
 		return false;
 	}
+	if (!FitsHeap(type, bytes)) {
+		Destroy(import);
+		Refuse(guest, bytes, "it would pass the budget of its memory heap");
+		return false;
+	}
 	const vk::MemoryAllocateFlagsInfo flags {.pNext = import_info, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
 	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
 	const auto allocated = device.allocateMemory(&allocate, nullptr, &import.memory);
@@ -425,6 +515,28 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	return true;
 }
 
+bool GuestHostView::FitsHeap(uint32_t type, uint64_t bytes) {
+	if (!m_graphics.memory_budget_ext_enabled) return true;
+	const auto                                  heap = m_graphics.physical_device_memory_properties.memoryTypes[type].heapIndex;
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgets {};
+	vk::PhysicalDeviceMemoryProperties2         memory {.pNext = &budgets};
+	m_graphics.physical_device.getMemoryProperties2(&memory);
+	const uint64_t reported = budgets.heapBudget[heap] != 0 ? budgets.heapBudget[heap] : UINT64_MAX;
+	const uint64_t budget   = std::min(reported, m_heap_budget_cap);
+	if (budget == UINT64_MAX) return true;
+	const uint64_t margin = std::max(HeapMargin, budget / HeapMarginShare);
+	const uint64_t limit  = budget > margin ? budget - margin : 0;
+	const uint64_t usage  = budgets.heapUsage[heap];
+	if (usage <= limit && bytes <= limit - usage) return true;
+	if (!m_heap_full_logged.exchange(true, std::memory_order_relaxed)) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-host-view] memory heap {} uses {} of a {} byte budget; host imports that would take it past {} bytes are "
+		    "refused\n",
+		    heap, usage, budget, limit));
+	}
+	return false;
+}
+
 void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
                               Backing backing, ImportAudit* audit) {
 	if (audit == nullptr && HostImportAuditEnabled()) {
@@ -433,10 +545,17 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 		audit->run_bytes.fetch_add(bytes, std::memory_order_relaxed);
 		ReportImportAudit();
 	}
+	const bool shared = backing.owner == 0 && WindowsViewImports();
 	while (bytes != 0) {
-		const auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
-		Imported   import;
-		if (ImportPiece(host, guest, piece, backing, import, audit)) made.push_back(import);
+		auto     piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
+		Imported import;
+		if (shared) piece = Share(host, guest, piece, import);
+		if (!import.memory && ImportPiece(host, guest, piece, backing, import, audit) && shared) {
+			std::lock_guard lock(m_hosted_mutex);
+			m_hosted[static_cast<VkDeviceMemory>(import.memory)] = {.allocation = import, .users = 1};
+			m_shareable[import.host] = static_cast<VkDeviceMemory>(import.memory);
+		}
+		if (import.memory) made.push_back(import);
 		host += piece;
 		guest += piece;
 		bytes -= piece;
@@ -608,7 +727,7 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 }
 
 void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
-	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size) return;
+	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size || !HasRefreshableHoles()) return;
 	uint64_t       guest_blocks  = 0;
 	uint64_t       direct_blocks = 0;
 	const uint8_t* view          = nullptr;
@@ -721,7 +840,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 }
 
 void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
-	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size) return;
+	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size || !HasHoles()) return;
 	const auto                             first = Common::AlignDown(vaddr, JoinBytes);
 	const auto                             last  = Common::AlignUp(vaddr + size, JoinBytes);
 	std::vector<std::pair<uint64_t, Hole>> claimed;
@@ -823,7 +942,7 @@ void GuestHostView::Publish() {
 			if (held) {
 				late.push_back(import);
 			} else {
-				m_imports.emplace(import.guest, import);
+				if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
 				taken.push_back(import);
 			}
 		}
@@ -842,6 +961,7 @@ void GuestHostView::Publish() {
 }
 
 void GuestHostView::Retire(Imported& import, uint64_t tick) {
+	Seal(import);
 	if (!m_reached) {
 		Destroy(import);
 		return;
@@ -914,6 +1034,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		std::lock_guard lock(m_mutex);
 		while (at != m_imports.end() && at->first < end) {
 			doomed.push_back(at->second);
+			m_covered.Subtract(at->second.guest, at->second.bytes);
 			at = m_imports.erase(at);
 		}
 	}
@@ -943,7 +1064,9 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& import: kept) m_imports.emplace(import.guest, import);
+		for (const auto& import: kept) {
+			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
+		}
 	}
 	for (const auto& import: kept) {
 		WriteEntries(import, true);

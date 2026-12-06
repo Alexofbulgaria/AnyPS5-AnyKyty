@@ -145,6 +145,7 @@ public:
 	static void            NoteStagedCommandProcessorRead();
 	void CacheFaultedMemory(uint64_t vaddr, uint64_t size);
 	void RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
+	[[nodiscard]] bool HasUnimportedLayout(uint64_t mapping_epoch) const noexcept;
 	uint64_t RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion);
 	void RequestUnimportedRange(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ImportGeneration();

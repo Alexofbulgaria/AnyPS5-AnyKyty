@@ -157,6 +157,19 @@ void mapsUnframedAddressesToRvas() {
     require(!RedZoneRvaRanges(image, headers, result), "a range outside the image was mapped");
 }
 
+void keepsOnlyTheLiveSpansOfNarrowedLeaves() {
+    std::vector<Codegen::RedZoneUnframed> unframed(4);
+    unframed[0] = {0x4000, 0x4100, "segment-relative access in a relocated leaf", "", std::vector<Codegen::RedZoneFunction>{{0x4010, 0x4020}, {0x4030, 0x4100}}};
+    unframed[1] = {0x5000, 0x5040, "overlaps another stub", "", std::nullopt};
+    unframed[2] = {0x6000, 0x6040, "segment-relative access in a relocated leaf", "", std::vector<Codegen::RedZoneFunction>{}};
+    unframed[3] = {0x4100, 0x4200, "segment-relative access in a relocated leaf", "", std::vector<Codegen::RedZoneFunction>{{0x40f0, 0x4108}}};
+    const auto ranges = RedZoneUnframedRanges(unframed);
+    require(ranges.size() == 3, "narrowed leaves kept " + std::to_string(ranges.size()) + " ranges, not 3");
+    require(ranges[0].Begin == 0x4010 && ranges[0].End == 0x4020, "the first live span of a narrowed leaf was not kept");
+    require(ranges[1].Begin == 0x4030 && ranges[1].End == 0x4108, "a live span was not clipped to its leaf and merged with the span next to it");
+    require(ranges[2].Begin == 0x5000 && ranges[2].End == 0x5040, "a leaf without live spans did not keep its whole range");
+}
+
 void refusesOtherImages() {
     std::vector<std::uint8_t> elf(0x400);
     elf[0] = 0x7f;
@@ -198,6 +211,7 @@ int main() {
         marksWithoutRangesAsBefore();
         refusesRangesItCannotKeep();
         mapsUnframedAddressesToRvas();
+        keepsOnlyTheLiveSpansOfNarrowedLeaves();
         refusesOtherImages();
         completeOnlyWithNothingLeft();
         std::cout << "red-zone mark tests passed\n";

@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/memoryTelemetry.h"
+#include "graphics/host_gpu/rangeSet.h"
 
 #include <algorithm>
 #include <atomic>
@@ -66,6 +67,8 @@ public:
 	};
 
 	static constexpr uint64_t RetiredBytesLimit = uint64_t {2} << 30u;
+	static constexpr uint64_t HeapMargin        = 4 * PieceBytes;
+	static constexpr uint64_t HeapMarginShare   = 8;
 	static constexpr size_t   TeardownBatch   = 256;
 	static constexpr uint64_t TeardownPauseNs = 1'000'000;
 
@@ -89,6 +92,8 @@ public:
 	void NoteReach() noexcept { m_reached = true; }
 	void NoteStore(uint64_t tick) noexcept { m_store_tick = tick; }
 	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     HasHoles() const noexcept { return m_has_holes.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     HasRefreshableHoles() const noexcept { return m_has_refreshable_holes.load(std::memory_order_acquire); }
 	void NoteOrderedCopy(uint64_t bytes) noexcept { m_stats.ordered += bytes; }
 	HoleChecks TakeHoleChecks();
 
@@ -100,16 +105,17 @@ public:
 			const auto& import = at->second;
 			const auto  begin  = std::max(vaddr, import.guest);
 			const auto  end    = std::min(vaddr + size, import.guest + import.bytes);
-			func(begin, end - begin, import.buffer, begin - import.guest);
+			func(begin, end - begin, import.buffer, import.offset + (begin - import.guest));
 		}
 	}
 
 	template <typename Func>
 	void ForEachGap(uint64_t vaddr, uint64_t size, Func&& func) const {
+		if (size == 0) return;
 		auto done = vaddr;
-		ForEachSource(vaddr, size, [&](uint64_t begin, uint64_t bytes, vk::Buffer, uint64_t) {
+		m_covered.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
 			if (done < begin) func(done, begin);
-			done = begin + bytes;
+			done = end;
 		});
 		if (done < vaddr + size) func(done, vaddr + size);
 	}
@@ -170,11 +176,17 @@ private:
 		vk::Buffer       buffer  = nullptr;
 		vk::DeviceMemory memory  = nullptr;
 		uint64_t         address = 0;
+		uint64_t         offset  = 0;
 		uint64_t         guest   = 0;
 		uint64_t         bytes   = 0;
 		uint8_t*         host    = nullptr;
 		void*            alias   = nullptr;
 		Backing          backing {};
+	};
+
+	struct Hosted {
+		Imported allocation;
+		uint64_t users = 0;
 	};
 
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
@@ -192,6 +204,10 @@ private:
 	void               DropHolesLocked(uint64_t begin, uint64_t end);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
+	[[nodiscard]] bool FitsHeap(uint32_t type, uint64_t bytes);
+	[[nodiscard]] uint64_t Share(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
+	void               Seal(const Imported& import);
+	[[nodiscard]] bool Unshare(Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
@@ -214,6 +230,7 @@ private:
 	bool                                 m_enabled    = false;
 	std::vector<std::unique_ptr<Buffer>> m_chunks;
 	std::map<uint64_t, Imported>         m_imports;
+	RangeSet                             m_covered;
 	std::vector<uint64_t>                m_words;
 	std::atomic<uint64_t>                m_generation {0};
 	bool                                 m_reached    = false;
@@ -226,6 +243,8 @@ private:
 	uint64_t              m_retired_bytes = 0;
 	std::atomic<uint64_t> m_retiring {0};
 	std::map<uint64_t, Hole> m_holes;
+	std::atomic<bool>     m_has_holes {false};
+	std::atomic<bool>     m_has_refreshable_holes {false};
 	std::atomic<bool>     m_arrived {false};
 	std::atomic<bool>     m_closed {false};
 	uint64_t              m_refused       = 0;
@@ -241,10 +260,15 @@ private:
 	};
 	QuietRefresh          m_quiet;
 	bool                  m_refusal_logged = false;
+	uint64_t              m_heap_budget_cap = UINT64_MAX;
+	std::atomic<bool>     m_heap_full_logged {false};
 	ImportAudit   m_fallback_import_audit;
 	ImportAudit   m_populated_import_audit;
 	ImportAudit   m_unchecked_import_audit;
 	std::atomic<int64_t>   m_next_import_audit_ms {};
+	std::mutex                            m_hosted_mutex;
+	std::map<VkDeviceMemory, Hosted>      m_hosted;
+	std::map<const uint8_t*, VkDeviceMemory> m_shareable;
 };
 
 }

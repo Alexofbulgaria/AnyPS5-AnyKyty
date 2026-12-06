@@ -526,6 +526,67 @@ struct ExitSite {
     Copied Trail;
 };
 
+std::optional<std::vector<RedZoneFunction>> liveRedZoneSpans(const std::uint8_t* seg, const std::vector<Insn>& body, const std::uint64_t base, const std::size_t limit) {
+    if (body.empty()) return std::nullopt;
+    const auto begin = static_cast<std::int64_t>(body.front().Offset);
+    const auto end = static_cast<std::int64_t>(body.back().Offset + body.back().Length);
+    std::map<std::int64_t, std::size_t> indexOf;
+    for (std::size_t k = 0; k < body.size(); ++k) indexOf.emplace(static_cast<std::int64_t>(body[k].Offset), k);
+    std::vector<std::vector<std::size_t>> predecessors(body.size());
+    std::vector<bool> live(body.size(), false);
+    std::vector<std::size_t> work;
+    const auto mark = [&](const std::size_t k) {
+        if (live[k]) return;
+        live[k] = true;
+        work.push_back(k);
+    };
+    for (std::size_t k = 0; k < body.size(); ++k) {
+        const auto& insn = body[k];
+        const auto* code = seg + insn.Offset;
+        const auto flow = insn.Info.FlowKind;
+        if (flow == ControlFlowKind::Call || flow == ControlFlowKind::IndirectCall || flow == ControlFlowKind::IndirectJump) return std::nullopt;
+        const auto lead = code[insn.Info.OpcodeOffset];
+        if (pushesOrPops(code, insn) || rspAdjustment(code, insn) || (!insn.Info.IsTwoByteOpcode && (lead == 0xc8 || lead == 0xc9))) return std::nullopt;
+        const auto use = memoryUse(code, insn);
+        if (use.RegisterRsp || (use.RspBased && (use.Indexed || use.Address))) return std::nullopt;
+        if (use.RspBased && use.RspDisp < 0) mark(k);
+        bool leaves = false;
+        if (flow == ControlFlowKind::Sequential || flow == ControlFlowKind::ConditionalBranch || flow == ControlFlowKind::Trap) {
+            if (k + 1 < body.size() && body[k + 1].Offset == insn.Offset + insn.Length) predecessors[k + 1].push_back(k);
+            else leaves = true;
+        }
+        if (flow == ControlFlowKind::ConditionalBranch || flow == ControlFlowKind::UnconditionalJump) {
+            if (!insn.Info.HasBranchTarget || insn.Info.HasRipRelativeDisp) return std::nullopt;
+            const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
+            if (target < begin || target >= end) leaves = true;
+            else {
+                const auto found = indexOf.find(target);
+                if (found == indexOf.end()) return std::nullopt;
+                predecessors[found->second].push_back(k);
+            }
+        }
+        if (leaves) mark(k);
+    }
+    while (!work.empty()) {
+        const auto k = work.back();
+        work.pop_back();
+        for (const auto previous : predecessors[k]) mark(previous);
+    }
+    std::vector<RedZoneFunction> spans;
+    for (std::size_t k = 0; k < body.size(); ++k) {
+        if (!live[k]) continue;
+        const auto first = base + body[k].Offset;
+        const auto last = first + body[k].Length;
+        if (!spans.empty() && spans.back().End == first) spans.back().End = last;
+        else spans.push_back({first, last});
+    }
+    if (static_cast<std::size_t>(end) < limit) {
+        if (!spans.empty() && spans.back().End == base + static_cast<std::uint64_t>(end)) spans.back().End = base + limit;
+        else spans.push_back({base + static_cast<std::uint64_t>(end), base + limit});
+    }
+    return spans;
+}
+
 void frameSegment(
     const std::vector<std::uint8_t>& fileBytes,
     const Domain::ProgramHeader& ph,
@@ -625,15 +686,18 @@ void frameSegment(
         const auto nextSpan = std::upper_bound(functionBegins.begin(), functionBegins.end(), function.Begin);
         const auto nextLimit = nextSpan == functionBegins.end() ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(*nextSpan - ph.MappedAddress);
         ++report.Functions;
+        std::vector<Insn> body;
+        bool decoded = false;
         const auto skip = [&](const char* reason, const char* first = nullptr) {
             ++report.Skipped[reason];
-            report.Unframed.push_back({function.Begin, function.End, reason, first != nullptr ? first : ""});
+            RedZoneUnframed unframed{function.Begin, function.End, reason, first != nullptr ? first : "", std::nullopt};
+            if (decoded) unframed.Live = liveRedZoneSpans(seg.data(), body, ph.MappedAddress, limit);
+            report.Unframed.push_back(std::move(unframed));
         };
 
         const auto codeEnd = std::min<std::size_t>(segSize, limit + 15);
         std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(codeEnd));
         code.resize(code.size() + 15, 0xcc);
-        std::vector<Insn> body;
         bool invalid = false;
         for (const auto& match : scanner->ScanCodeSection(code, 0, code.size())) {
             const auto address = start + static_cast<std::size_t>(match.Offset);
@@ -656,6 +720,7 @@ void frameSegment(
             if (crossing) break;
         }
         if (invalid || body.size() < 3) continue;
+        decoded = true;
         const auto at = [&](const std::size_t k) { return seg.data() + body[k].Offset; };
         std::map<std::size_t, std::size_t> indexOf;
         for (std::size_t k = 0; k < body.size(); ++k) indexOf[body[k].Offset] = k;

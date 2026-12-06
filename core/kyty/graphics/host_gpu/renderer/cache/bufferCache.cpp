@@ -2225,6 +2225,11 @@ void BufferCache::RequestUnimportedRange(uint64_t vaddr, uint64_t size) {
 	m_host_view->ForEachGap(begin, end - begin, [this](uint64_t from, uint64_t to) { RequestDeviceRange(from, to - from); });
 }
 
+bool BufferCache::HasUnimportedLayout(uint64_t mapping_epoch) const noexcept {
+	if (m_host_view == nullptr || m_host_view->HasRefreshableHoles()) return false;
+	return std::array<uint64_t, 3> {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()} == m_unimported_layout;
+}
+
 uint64_t BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion) {
 	m_host_view->Refresh(m_guest_mirror->Base(), m_guest_mirror->GuestSpan());
 	const std::array layout {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()};
@@ -4829,10 +4834,10 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 
 void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	if (!m_graphics.CanReportMemoryUsage()) return;
-	const bool cumulative = m_admit_fresh_bytes >= GuestMirror::ChunkBytes;
-	if (size < GuestMirror::ChunkBytes && !cumulative) return;
+	const bool cumulative = m_admit_fresh_bytes >= GuestMirror::AdmitBytes;
+	if (size < GuestMirror::AdmitBytes && !cumulative) return;
 	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
-	if (growth < GuestMirror::ChunkBytes && !cumulative) return;
+	if (growth < GuestMirror::AdmitBytes && !cumulative) return;
 	m_admit_fresh_bytes = 0;
 	const auto local    = m_graphics.GetLocalMemoryUsage();
 	const auto ceiling  = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
@@ -4840,7 +4845,7 @@ void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
 	if (wanted <= ceiling) return;
 	const auto  over   = wanted - ceiling;
-	const char* reason = growth < GuestMirror::ChunkBytes ? "cumulative mirror growth" : "a large request";
+	const char* reason = growth < GuestMirror::AdmitBytes ? "cumulative mirror growth" : "a large request";
 	const auto  cold   = GiveBackColdBlocks(over, reason);
 	const auto  given  = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
 	                                                          "clean blocks unused since the frame before", reason)

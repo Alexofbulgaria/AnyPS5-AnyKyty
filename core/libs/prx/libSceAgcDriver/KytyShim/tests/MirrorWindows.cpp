@@ -20,6 +20,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -66,6 +67,7 @@ struct MirrorWindowsTestAccess {
 		graphics.m_memory_usage_override   = usage;
 	}
 	static void ForgetMemory(GraphicContext& graphics) { graphics.m_memory_override_enabled = false; }
+	static GuestHostView::HoleChecks TakeHoleChecks(BufferCache& cache) { return cache.m_host_view->TakeHoleChecks(); }
 };
 
 }
@@ -1061,7 +1063,7 @@ const char* CheckStarvation(GraphicContext& graphics, uint64_t address) {
 
 const char* CheckLargeRequest(GraphicContext& graphics) {
 	constexpr uint64_t GiB     = GuestMirror::GiB;
-	constexpr uint64_t Large   = GuestMirror::ChunkBytes;
+	constexpr uint64_t Large   = GuestMirror::AdmitBytes;
 	constexpr uint64_t Fixture = 962 * GiB;
 	struct Forget {
 		GraphicContext& graphics;
@@ -1224,8 +1226,8 @@ const char* CheckStarvationRecent(GraphicContext& graphics, uint64_t address) {
 
 const char* CheckCumulativeGrowth(GraphicContext& graphics) {
 	constexpr uint64_t GiB     = GuestMirror::GiB;
-	constexpr uint64_t Chunk   = GuestMirror::ChunkBytes;
-	constexpr uint64_t Step    = Chunk / 4;
+	constexpr uint64_t Admit   = GuestMirror::AdmitBytes;
+	constexpr uint64_t Step    = Admit / 4;
 	constexpr uint64_t Fixture = 962 * GiB;
 	struct Forget {
 		GraphicContext& graphics;
@@ -1639,6 +1641,71 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 	return failure;
 }
 
+const char* CheckGapsFollowImports(GraphicContext& graphics, uint64_t address) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       buffers = renderer.GetBufferCache();
+	const auto* view    = buffers.GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) {
+		g_unchecked = "the device does not import host memory";
+		return nullptr;
+	}
+	constexpr uint64_t Page = GuestHostView::PageSize;
+	using Gaps              = std::vector<std::pair<uint64_t, uint64_t>>;
+	bool       overlapped   = false;
+	const auto sources      = [&] {
+		Gaps gaps;
+		auto done = address;
+		view->ForEachSource(address, GuestBytes, [&](uint64_t begin, uint64_t bytes, vk::Buffer, uint64_t) {
+			if (begin < done) overlapped = true;
+			if (done < begin) gaps.emplace_back(done, begin);
+			done = begin + bytes;
+		});
+		if (done < address + GuestBytes) gaps.emplace_back(done, address + GuestBytes);
+		return gaps;
+	};
+	const auto gaps = [&] {
+		Gaps found;
+		view->ForEachGap(address, GuestBytes, [&](uint64_t from, uint64_t to) { found.emplace_back(from, to); });
+		return found;
+	};
+	const auto inside = [](const Gaps& found, uint64_t begin, uint64_t end) {
+		return std::ranges::any_of(found, [&](const auto& gap) { return gap.first <= begin && end <= gap.second; });
+	};
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < GuestBytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+	const auto cut    = address + 2 * Page;
+	const auto tail   = address + 5 * Page;
+	const auto verify = [&]() -> const char* {
+		if (!renderer.MapMemory(address, GuestBytes)) return "could not admit the fixture of cut imports";
+		renderer.PrepareBda(false, false);
+		if (view->Lookup(address) == 0) {
+			g_unchecked = "the driver did not import the guest memory of the fixture";
+			return nullptr;
+		}
+		if (gaps() != sources()) return "the gaps of fresh imports differ from the imports";
+		buffers.ForgetGuestMemory(cut, Page);
+		buffers.ForgetGuestMemory(tail, 2 * Page);
+		const auto after_cut = gaps();
+		if (after_cut != sources()) return "the gaps of cut imports differ from the imports kept beside the cuts";
+		if (!inside(after_cut, cut, cut + Page) || !inside(after_cut, tail, tail + 2 * Page)) return "a forgotten range is not a gap";
+		if (view->Lookup(address) == 0 || view->Lookup(address + GuestBytes - Page) == 0) return "a cut lost the imports beside it";
+		if (!renderer.MapMemory(cut, Page) || !renderer.MapMemory(tail, 2 * Page)) return "could not admit the cut ranges again";
+		renderer.PrepareBda(false, false);
+		if (gaps() != sources()) return "the gaps of imports made again differ from the imports";
+		renderer.UnmapMemory(address, GuestBytes);
+		if (gaps() != Gaps {{address, address + GuestBytes}} || sources() != gaps()) return "an unmapped fixture is not one gap";
+		return overlapped ? "two imports cover the same guest memory" : nullptr;
+	};
+	const auto* failure = verify();
+	Finish(scheduler);
+	renderer.UnmapMemory(address, GuestBytes);
+	return failure;
+}
+
 const char* CheckDisabledRayTracingPreparation(GraphicContext& graphics, uint64_t address) {
 	const auto ray_query = std::exchange(graphics.ray_query_enabled, false);
 	const auto native_ray = std::exchange(graphics.native_ray_tracing_enabled, false);
@@ -1973,6 +2040,9 @@ const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmen
 			const auto target_bytes = segmented ? 2 * Piece : Bytes;
 			if (totals.bytes != target_bytes || totals.pending != Bytes - target_bytes ||
 			    (view->Lookup(Address + Untouched) == 0) != segmented) return "the Windows import did not match its expected piece coverage";
+			if (segmented && (!view->HasHoles() || !view->HasRefreshableHoles() || cache.HasUnimportedLayout(renderer.MappingEpoch()))) {
+				return "deferred Windows holes did not keep refreshable-hole tracking active";
+			}
 			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address), FirstValue) ||
 			    !ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + Last), LastValue)) return "the GPU did not read the Windows sparse imported edges";
 			if (!segmented && !ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + Late), 0)) return "the whole import did not read a zero hole";
@@ -1996,6 +2066,16 @@ const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmen
 			renderer.PrepareBda(false, true);
 			if (segmented && (view->Generation() == before_unknown || view->Totals().pending != 0 || view->Totals().bytes != target_bytes)) {
 				return "unknown GPU read reach did not drain the remaining deferred Windows pieces";
+			}
+			if (segmented) {
+				if (view->HasRefreshableHoles() || !cache.HasUnimportedLayout(renderer.MappingEpoch())) {
+					return "draining deferred Windows holes did not clear refreshable-hole state";
+				}
+				static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+				renderer.PrepareBda(false, true);
+				if (MirrorWindowsTestAccess::TakeHoleChecks(cache).refreshes != 0) {
+					return "full BDA preparation refreshed holes after deferred Windows holes were drained";
+				}
 			}
 			if (!reads(Unknown, UnknownValue) ||
 			    !reads(Untouched, 0)) return "unknown GPU read reach missed a late unflushed CPU write or an untouched hole";
@@ -2308,6 +2388,9 @@ const char* CheckSparseImport(GraphicContext& graphics) {
 		}
 		if (view->Lookup(Sparse + Later) != 0 || view->Lookup(Sparse + Untouched) != 0) return "a hole of a sparse range is imported";
 		if (view->Totals().pending < Bytes - Written.size() * (GuestHostView::JoinBytes + Page)) return "the holes of a sparse range are not kept";
+		if (!view->HasHoles() || !view->HasRefreshableHoles() || buffers.HasUnimportedLayout(renderer.MappingEpoch())) {
+			return "host-backed sparse holes did not keep refreshable-hole tracking active";
+		}
 		*reinterpret_cast<volatile uint64_t*>(Sparse + Later) = 0x5eed5eed00c0ffeeull;
 		buffers.RequestUnimportedRange(Sparse + Later, sizeof(uint64_t));
 		if (!reads(Sparse + Later)) return "a hole written after the import was not imported when the GPU asked for it";
@@ -2323,7 +2406,9 @@ const char* CheckSparseImport(GraphicContext& graphics) {
 	};
 	const auto* failure = verify();
 	renderer.UnmapMemory(Sparse, Bytes);
-	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0)) failure = "an unmap of a sparse range kept its holes";
+	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0 || view->HasHoles() || view->HasRefreshableHoles())) {
+		failure = "an unmap of a sparse range kept its holes";
+	}
 	if (DoMunmap_nid_no_patch(mapped, Bytes) != 0 && failure == nullptr) failure = "could not unmap a sparse guest range";
 	return failure;
 #endif
@@ -2389,6 +2474,9 @@ const char* CheckManyImports(GraphicContext& graphics) {
 			if (!reads(Many + at)) return "a written slice of many imports does not read its guest memory";
 		}
 		if (view->Totals().holes != 1 || view->Totals().pending != HoleBytes) return "the holes of adjacent imports are not kept as one hole";
+		if (!view->HasHoles() || !view->HasRefreshableHoles() || buffers.HasUnimportedLayout(renderer.MappingEpoch())) {
+			return "adjacent host-backed holes did not keep refreshable-hole tracking active";
+		}
 		*reinterpret_cast<volatile uint64_t*>(Many + Written) = 0x5eed5eed00c0ffeeull;
 		renderer.PrepareBda(false, true);
 		if (!reads(Many + Written)) return "a dispatch with no known reach did not import a page written in the hole of adjacent imports";
@@ -2402,14 +2490,329 @@ const char* CheckManyImports(GraphicContext& graphics) {
 	};
 	const auto* failure = verify();
 	renderer.UnmapMemory(Many, Bytes);
-	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0)) failure = "an unmap of many imports kept their holes";
+	if (failure == nullptr && (view->Totals().holes != 0 || view->Totals().pending != 0 || view->HasHoles() || view->HasRefreshableHoles())) {
+		failure = "an unmap of many imports kept their holes";
+	}
 	if (DoMunmap_nid_no_patch(mapped, Bytes) != 0 && failure == nullptr) failure = "could not unmap the guest range of many imports";
 	return failure;
 #endif
 }
+
+const char* CheckAliasedImports(GraphicContext& graphics) {
+#ifndef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	if (Libs::LibKernel::Memory::WindowsSparseDirectShadowEnabled()) return nullptr;
+	constexpr uint64_t Slice   = 0x10000;
+	constexpr uint64_t Slices  = 16;
+	constexpr uint64_t Half    = Slices / 2;
+	constexpr uint64_t Bytes   = Slices * Slice;
+	constexpr uint64_t Spacing = 4 * WindowsSparseMiB;
+	constexpr uint64_t Aliases = 4;
+	constexpr uint64_t Address = WindowsSparseAddress - 64 * WindowsSparseMiB;
+	const auto         first   = static_cast<int64_t>(sceKernelGetDirectMemorySize()) - static_cast<int64_t>(16 * WindowsSparseMiB);
+	const auto         alias   = [](uint64_t index) { return Address + index * Spacing; };
+	std::vector<int64_t> blocks;
+	for (uint64_t index = 0; index < Slices; index++) {
+		const auto at    = first + static_cast<int64_t>(index * Slice);
+		int64_t    block = 0;
+		if (sceKernelAllocateDirectMemory(at, at + static_cast<int64_t>(Slice), Slice, Slice, 0, &block) != 0) break;
+		blocks.push_back(block);
+		if (block != at) break;
+	}
+	const auto block_of = [](uint64_t index, uint64_t slice) { return index == 2 ? (slice + Half) % Slices : slice; };
+	std::array<uint64_t, Aliases> mapped {};
+	const auto map = [&](uint64_t index) {
+		for (; mapped[index] < Slices; mapped[index]++) {
+			const auto slice = mapped[index];
+			if (!MapWindowsDirectFixture(alias(index) + slice * Slice, Slice, first + static_cast<int64_t>(block_of(index, slice) * Slice))) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const auto verify = [&]() -> const char* {
+		if (blocks.size() != Slices || blocks.back() != first + static_cast<int64_t>((Slices - 1) * Slice)) {
+			return "could not allocate adjacent blocks of direct memory";
+		}
+		for (uint64_t index = 0; index + 1 < Aliases; index++) {
+			if (!map(index)) return "could not map the aliases of direct memory";
+		}
+		auto* guest = reinterpret_cast<uint32_t*>(alias(0));
+		for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+		RenderContext    renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		if (view == nullptr || !view->Enabled()) {
+			g_unchecked = "the device does not import host memory";
+			return nullptr;
+		}
+		if (!renderer.GetBufferCache().GetGuestMirror()->Holds(Address, Aliases * Spacing)) return "the aliases of direct memory lie outside the guest mirror";
+		AddressReader reader(graphics, scheduler, 16);
+		const auto    reads = [&](uint64_t guest_address) {
+			const auto page = view->Lookup(guest_address & ~(GuestHostView::PageSize - 1));
+			if (page == 0) return false;
+			reader.Record(scheduler, page + (guest_address & (GuestHostView::PageSize - 1)), 8);
+			Finish(scheduler);
+			const auto words = reader.Words(8);
+			return std::memcmp(words.data(), reinterpret_cast<const void*>(guest_address), 8) == 0;
+		};
+		const auto all_read = [&](uint64_t index) {
+			for (const auto at: {uint64_t {0}, Half * Slice - 8, Half * Slice, Bytes - 8}) {
+				if (!reads(alias(index) + at)) return false;
+			}
+			return true;
+		};
+		const auto imported = [] { return MemoryTelemetry::imported.load(std::memory_order_relaxed); };
+		const auto settle   = [&] {
+			Finish(scheduler);
+			renderer.PrepareBda(false, false);
+		};
+		const auto check = [&]() -> const char* {
+			const auto before = view->Totals();
+			const auto bytes  = imported();
+			for (uint64_t index = 0; index + 1 < Aliases; index++) {
+				for (uint64_t slice = 0; slice < Slices; slice++) {
+					if (!renderer.MapMemory(alias(index) + slice * Slice, Slice)) return "a slice of an alias of direct memory was not admitted";
+				}
+			}
+			renderer.PrepareBda(false, false);
+			if (view->Totals().refused != before.refused) return "the driver refused an import of aliased direct memory";
+			if (imported() != bytes + Bytes) return "aliases of the same direct memory were imported more than once";
+			for (uint64_t slice = 0; slice < Slices; slice++) {
+				const auto own = view->Lookup(alias(0) + slice * Slice);
+				if (own == 0 || view->Lookup(alias(1) + slice * Slice) != own ||
+				    view->Lookup(alias(2) + ((slice + Half) % Slices) * Slice) != own) {
+					return "an alias of direct memory does not read through the import of its host pages";
+				}
+			}
+			for (uint64_t index = 0; index + 1 < Aliases; index++) {
+				if (!all_read(index)) return "an alias of direct memory does not read its guest memory";
+			}
+			renderer.UnmapMemory(alias(0), Bytes);
+			settle();
+			if (view->Lookup(alias(0)) != 0) return "an unmapped alias of direct memory kept its import";
+			if (imported() != bytes + Bytes) return "an unmap of one alias freed the import the other aliases read through";
+			if (!all_read(1) || !all_read(2)) return "an alias lost its guest memory when another alias of it was unmapped";
+			if (!map(Aliases - 1)) return "could not map an alias of direct memory after an unmap";
+			for (uint64_t slice = 0; slice < Slices; slice++) {
+				if (!renderer.MapMemory(alias(Aliases - 1) + slice * Slice, Slice)) return "a slice of an alias of direct memory was not admitted";
+			}
+			renderer.PrepareBda(false, false);
+			if (view->Lookup(alias(Aliases - 1)) == 0 || view->Lookup(alias(Aliases - 1)) == view->Lookup(alias(1))) {
+				return "an alias mapped after an unmap of its host pages reused an import that held the unmapped pages";
+			}
+			if (!all_read(Aliases - 1)) return "an alias mapped after an unmap does not read its guest memory";
+			for (uint64_t index = 1; index < Aliases; index++) renderer.UnmapMemory(alias(index), Bytes);
+			settle();
+			if (imported() != bytes || view->Totals().imports != before.imports) return "an unmap of every alias left an import of their host pages";
+			return nullptr;
+		};
+		const auto* failure = check();
+		for (uint64_t index = 0; index < Aliases; index++) renderer.UnmapMemory(alias(index), Bytes);
+		Finish(scheduler);
+		return failure;
+	};
+	const auto* failure   = verify();
+	int         unmapped  = 0;
+	for (uint64_t index = 0; index < Aliases; index++) {
+		if (mapped[index] != 0 && sceKernelMunmap(alias(index), mapped[index] * Slice) != 0) unmapped = -1;
+	}
+	int released = 0;
+	for (const auto block: blocks) released |= sceKernelReleaseDirectMemory(block, Slice);
+	if (failure == nullptr && (unmapped != 0 || released != 0)) return "could not release the aliases of direct memory";
+	if (failure == nullptr && g_unchecked.empty()) std::printf("%s: aliased Windows imports passed\n", Name);
+	return failure;
+#endif
 }
 
-extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
+const char* CheckRefreshableHolesFastPath(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t Page       = GuestHostView::PageSize;
+	constexpr uint64_t FirstSpan  = 2 * Page;
+	constexpr uint64_t SecondSpan = Page;
+	constexpr uint64_t SecondAt   = FirstSpan;
+	constexpr uint64_t FirstWord  = 0x3141592653589793ull;
+	constexpr uint64_t SecondWord = 0x2718281828459045ull;
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache  = renderer.GetBufferCache();
+	auto*       mirror = cache.GetGuestMirror();
+	const auto* view   = cache.GetGuestHostView();
+	if (view == nullptr) return "the refreshable-hole fast-path fixture has no guest host view";
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < (FirstSpan + SecondSpan) / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+	*reinterpret_cast<uint64_t*>(address) = FirstWord;
+	if (!renderer.MapMemory(address, FirstSpan)) return "could not admit the refreshable-hole fast-path fixture";
+	const auto verify = [&]() -> const char* {
+		renderer.PrepareBda(false, true);
+		if (view->HasRefreshableHoles()) return "a fully resident flexible range reported refreshable holes";
+		if (!cache.HasUnimportedLayout(renderer.MappingEpoch())) return "full BDA preparation did not cache the unimported layout";
+		static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+		renderer.PrepareBda(false, true);
+		renderer.PrepareBda(false, true);
+		if (MirrorWindowsTestAccess::TakeHoleChecks(cache).refreshes != 0) {
+			return "repeated full BDA preparation refreshed holes when no refreshable holes existed";
+		}
+		*reinterpret_cast<uint64_t*>(address + SecondAt) = SecondWord;
+		if (!renderer.MapMemory(address + SecondAt, SecondSpan)) return "could not admit the second refreshable-hole range";
+		if (cache.HasUnimportedLayout(renderer.MappingEpoch())) return "mapping a new range did not invalidate the unimported layout cache";
+		renderer.PrepareBda(false, true);
+		if (!cache.HasUnimportedLayout(renderer.MappingEpoch())) return "full BDA preparation after a new mapping did not refresh the unimported layout cache";
+		AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+		const auto    imported = view->Lookup(address + SecondAt);
+		if (imported != 0) {
+			reader.Record(scheduler, imported, sizeof(uint64_t));
+		} else {
+			if (!mirror->Requested(address + SecondAt, sizeof(uint64_t))) return "full BDA preparation did not request the newly mapped unimported range";
+			reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(address + SecondAt), sizeof(uint64_t));
+		}
+		Finish(scheduler);
+		const auto words = reader.Words(sizeof(uint64_t));
+		if (std::memcmp(words.data(), &SecondWord, sizeof(SecondWord)) != 0) {
+			return "full BDA preparation after a new mapping did not expose the newly written word";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(address, FirstSpan + SecondSpan);
+	Finish(scheduler);
+	if (failure == nullptr && (view->HasHoles() || view->HasRefreshableHoles())) {
+		failure = "unmapping the refreshable-hole fast-path fixture left hole flags set";
+	}
+	return failure;
+}
+
+void SetHeapBudgetCap(const char* mib) {
+#ifdef _WIN32
+	_putenv_s("KYTY_HOST_IMPORT_BUDGET_MB", mib == nullptr ? "" : mib);
+#else
+	if (mib == nullptr) {
+		unsetenv("KYTY_HOST_IMPORT_BUDGET_MB");
+	} else {
+		setenv("KYTY_HOST_IMPORT_BUDGET_MB", mib, 1);
+	}
+#endif
+}
+
+const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t Bytes = 4 * GuestHostView::PageSize;
+	auto*              guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+	{
+		RenderContext    renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		if (view == nullptr || !view->Enabled()) {
+			g_unchecked = "the device does not import host memory";
+			return nullptr;
+		}
+		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer.PrepareBda(false, false);
+		const bool imported = view->Lookup(address) != 0 && view->Totals().refused == 0;
+		renderer.UnmapMemory(address, Bytes);
+		Finish(scheduler);
+		if (!imported) return "an import that fits the budget of its memory heap was refused";
+	}
+	SetHeapBudgetCap("1");
+	RenderContext renderer(graphics);
+	SetHeapBudgetCap(nullptr);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache  = renderer.GetBufferCache();
+	auto&       mirror = *cache.GetGuestMirror();
+	const auto* view   = cache.GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) return "the device stopped importing host memory under a lower heap budget";
+	const auto before = view->Totals();
+	const auto check  = [&]() -> const char* {
+		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer.PrepareBda(false, false);
+		const auto after = view->Totals();
+		if (view->Lookup(address) != 0 || after.bytes != before.bytes) return "an import that passes the budget of its memory heap was made";
+		if (after.refused == before.refused) return "an import that passes the budget of its memory heap was not refused";
+		renderer.PrepareBda(false, true);
+		if (!mirror.Requested(address, Bytes)) return "a range refused for the heap budget was not requested in the mirror";
+		Finish(scheduler);
+		if (!Bound(mirror, address, Bytes)) return "a range refused for the heap budget was not bound in the mirror";
+		AddressReader reader(graphics, scheduler, 16);
+		for (const uint64_t at: {uint64_t {0}, Bytes / 2, Bytes - 16}) {
+			reader.Record(scheduler, mirror.DeviceAddress() + mirror.Offset(address + at), 16);
+			Finish(scheduler);
+			if (!ReadsPattern(reader.Words(16), at / sizeof(uint32_t))) {
+				return "the GPU does not read a range refused for the heap budget through the mirror";
+			}
+		}
+		return nullptr;
+	};
+	const auto* failure = check();
+	renderer.UnmapMemory(address, Bytes);
+	Finish(scheduler);
+	return failure;
+}
+
+uint64_t MapGuestFixture() {
+	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
+	void*              guest   = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, GuestBytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) return 0;
+	return Fixture;
+}
+}
+
+extern "C" int RunKytyHeapBudgetTest() {
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	auto&                           graphics = gpu.graphics;
+	if (const auto* unavailable = gpu.Initialize(false, true, true)) {
+		std::printf("%s: skipped, %s\n", Name, unavailable);
+		return 77;
+	}
+	if (!graphics.memory_budget_ext_enabled) {
+		std::printf("%s: skipped, the device reports no memory budget\n", Name);
+		return 77;
+	}
+	if (!graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
+		return 1;
+	}
+	const auto address = MapGuestFixture();
+	if (address == 0) {
+		std::fprintf(stderr, "%s: FAILED: could not map guest backing\n", Name);
+		return 1;
+	}
+	const auto* failure = CheckHeapBudget(graphics, address);
+	if (sceKernelMunmap(address, GuestBytes) != 0) {
+		std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
+		return 1;
+	}
+	if (failure != nullptr) {
+		std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+		return 1;
+	}
+	if (!g_unchecked.empty()) {
+		std::printf("%s: skipped, %s\n", Name, g_unchecked.c_str());
+		return 77;
+	}
+	std::printf("%s: heap budget ok\n", Name);
+	return 0;
+}
+
+extern "C" int RunKytyMirrorWindowsTest(int mode) {
+	const bool sparse_import_only     = mode == 1;
+	const bool refreshable_holes_only = mode == 2;
+	const bool gaps_only              = mode == 3;
 	Common::InitializeThreads();
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
@@ -2440,12 +2843,12 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	}
 #ifdef _WIN32
 	const auto* mode_value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
-	const std::string_view mode = mode_value == nullptr ? "" : mode_value;
-	const bool segmented = mode == "1" || mode == "transient";
+	const std::string_view sparse_mode = mode_value == nullptr ? "" : mode_value;
+	const bool segmented = sparse_mode == "1" || sparse_mode == "transient";
 	const auto* benchmark_value = std::getenv("ANYPS5_TEST_WINDOWS_SPARSE_DIRECT_BENCHMARK");
 	const std::string_view benchmark = benchmark_value == nullptr ? "" : benchmark_value;
-	if (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline" || benchmark == "post-unknown-shader") {
-		const auto* failure = segmented || mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, mode, benchmark, benchmark == "post-unknown-pipeline") :
+	if (!refreshable_holes_only && (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline" || benchmark == "post-unknown-shader")) {
+		const auto* failure = segmented || sparse_mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, sparse_mode, benchmark, benchmark == "post-unknown-pipeline") :
 		                      "the Windows benchmark requires observe, 1, or transient sparse direct mode";
 		if (failure != nullptr) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
@@ -2461,7 +2864,39 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 		std::fprintf(stderr, "%s: FAILED: could not map guest backing\n", Name);
 		return 1;
 	}
-	const auto  address = reinterpret_cast<uint64_t>(guest);
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	if (gaps_only) {
+		const auto* failure = CheckGapsFollowImports(graphics, address);
+		if (sceKernelMunmap(address, GuestBytes) != 0 && failure == nullptr) failure = "could not unmap guest backing";
+		if (failure != nullptr) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+		if (!g_unchecked.empty()) {
+			std::printf("%s: skipped, %s\n", Name, g_unchecked.c_str());
+			return 77;
+		}
+		std::printf("%s: gaps follow imports ok\n", Name);
+		return 0;
+	}
+	if (refreshable_holes_only) {
+		const auto* failure = CheckRefreshableHolesFastPath(graphics, address);
+#ifdef _WIN32
+		if (failure == nullptr && (segmented || sparse_mode == "observe")) {
+			failure = CheckWindowsSparseDirectImport(graphics, segmented);
+		}
+#endif
+		if (sceKernelMunmap(address, GuestBytes) != 0) {
+			std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
+			return 1;
+		}
+		if (failure != nullptr) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+		std::printf("%s: refreshable holes ok\n", Name);
+		return 0;
+	}
 	const auto* failure = CheckWindows(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
@@ -2477,10 +2912,12 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCut(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, false);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckRefreshableHolesFastPath(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckAliasedImports(graphics);
 #ifdef _WIN32
-	if (failure == nullptr && g_skipped.empty() && (segmented || mode == "observe")) {
+	if (failure == nullptr && g_skipped.empty() && (segmented || sparse_mode == "observe")) {
 		failure = CheckWindowsSparseDirectImport(graphics, segmented);
 		if (failure == nullptr) failure = CheckWindowsSparseDirectFallback(graphics, address);
 		if (failure == nullptr && segmented) failure = CheckWindowsSparseDirectRetirement(graphics);
