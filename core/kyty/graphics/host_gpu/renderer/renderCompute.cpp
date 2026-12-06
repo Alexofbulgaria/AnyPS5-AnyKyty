@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <deque>
 #include <fmt/format.h>
 #include <limits>
 #include <mutex>
@@ -874,41 +875,88 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 struct IndirectThreadClamps {
 	static constexpr uint32_t Slots = 1024;
 
+	struct PendingEntry {
+		uint32_t slot        = 0;
+		uint64_t shader_hash = 0;
+	};
+
 	IndirectThreadClamps(GraphicContext& graphics, CommandScheduler& scheduler)
 	    : stride(std::max<uint64_t>(sizeof(uint32_t), graphics.GetPhysicalDeviceProperties().limits.nonCoherentAtomSize)),
 	      buffer(graphics, scheduler, MemoryUsage::Download, 0, AllFlags, Slots * stride, MemoryTelemetry::Kind::Indirect) {}
 
-	uint32_t Acquire() {
+	uint32_t Acquire(uint64_t tick, uint64_t shader_hash, bool& schedule_drain) {
 		Common::LockGuard lock(mutex);
+		uint32_t acquired = Slots;
 		for (uint32_t tries = 0; tries < Slots; ++tries) {
 			const auto slot = next++ % Slots;
 			if (!pending[slot]) {
 				pending[slot] = true;
-				return slot;
+				acquired      = slot;
+				break;
 			}
 		}
-		return Slots;
+		if (acquired == Slots) {
+			schedule_drain = false;
+			return Slots;
+		}
+		if (!batches.empty() && batches.back().first == tick) {
+			batches.back().second.push_back({acquired, shader_hash});
+			schedule_drain = false;
+		} else {
+			std::vector<PendingEntry> entries;
+			entries.reserve(32);
+			entries.push_back({acquired, shader_hash});
+			batches.emplace_back(tick, std::move(entries));
+			schedule_drain = true;
+		}
+		return acquired;
 	}
 
-	void Finish(uint32_t slot, uint64_t shader_hash) {
-		const auto offset = slot * stride;
-		buffer.Invalidate(offset, sizeof(uint32_t));
-		uint32_t clamped = 0;
-		std::memcpy(&clamped, buffer.Mapped().data() + offset, sizeof(clamped));
-		EXIT_IF(clamped == 2u);
-		if (clamped != 0u) {
-			Common::HackNotice::Report("indirect dispatch group count clamped to maxComputeWorkGroupCount on the GPU",
-			                           "IndirectThreadPass", shader_hash, 0);
+	void FinishTick(uint64_t tick) {
+		std::vector<PendingEntry> entries;
+		{
+			Common::LockGuard lock(mutex);
+			for (auto it = batches.begin(); it != batches.end(); ++it) {
+				if (it->first == tick) {
+					entries = std::move(it->second);
+					batches.erase(it);
+					break;
+				}
+			}
+		}
+		if (entries.empty()) {
+			return;
+		}
+		uint32_t min_slot = Slots;
+		uint32_t max_slot = 0;
+		for (const auto& entry: entries) {
+			min_slot = std::min(min_slot, entry.slot);
+			max_slot = std::max(max_slot, entry.slot);
+		}
+		buffer.Invalidate(min_slot * stride, (max_slot - min_slot + 1) * stride);
+		const auto* mapped = buffer.Mapped().data();
+		for (const auto& entry: entries) {
+			uint32_t clamped = 0;
+			std::memcpy(&clamped, mapped + entry.slot * stride, sizeof(clamped));
+			EXIT_IF(clamped == 2u);
+			if (clamped != 0u) {
+				Common::HackNotice::Report(
+				    "indirect dispatch group count clamped to maxComputeWorkGroupCount on the GPU",
+				    "IndirectThreadPass", entry.shader_hash, 0);
+			}
 		}
 		Common::LockGuard lock(mutex);
-		pending[slot] = false;
+		for (const auto& entry: entries) {
+			pending[entry.slot] = false;
+		}
 	}
 
-	uint64_t                  stride;
-	Buffer                    buffer;
-	Common::Mutex             mutex;
-	std::array<bool, Slots>   pending {};
-	uint32_t                  next = 0;
+	uint64_t                                                  stride;
+	Buffer                                                    buffer;
+	Common::Mutex                                             mutex;
+	std::array<bool, Slots>                                   pending {};
+	std::deque<std::pair<uint64_t, std::vector<PendingEntry>>> batches;
+	uint32_t                                                  next = 0;
 };
 
 struct IndirectThreadPass {
@@ -971,10 +1019,12 @@ struct IndirectThreadPass {
 	template <typename Recorder>
 	void Record(const Recorder& vk_buffer, const vk::DescriptorBufferInfo (&infos)[3], Push push,
 	            uint64_t shader_hash) {
-		auto slot = clamps->Acquire();
+		const auto tick = scheduler.CurrentTick();
+		bool       schedule_drain = false;
+		auto       slot = clamps->Acquire(tick, shader_hash, schedule_drain);
 		if (slot == IndirectThreadClamps::Slots) {
 			clamps = std::make_shared<IndirectThreadClamps>(graphics, scheduler);
-			slot = clamps->Acquire();
+			slot   = clamps->Acquire(tick, shader_hash, schedule_drain);
 		}
 		push.clamp_slot = static_cast<uint32_t>(slot * clamps->stride / sizeof(uint32_t));
 		const vk::DescriptorBufferInfo all[] {infos[0], infos[1], infos[2],
@@ -1001,12 +1051,14 @@ struct IndirectThreadPass {
 		vk::MemoryBarrier after {};
 		after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
-		                      vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eHostRead;
+		                      vk::AccessFlagBits::eUniformRead;
 		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 		                          vk::PipelineStageFlagBits::eDrawIndirect |
-		                              vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eHost,
+		                              vk::PipelineStageFlagBits::eComputeShader,
 		                          {}, 1, &after, 0, nullptr, 0, nullptr);
-		scheduler.DeferHostOperation([clamps = clamps, slot, shader_hash] { clamps->Finish(slot, shader_hash); });
+		if (schedule_drain) {
+			scheduler.DeferHostOperation([clamps = clamps, tick] { clamps->FinishTick(tick); });
+		}
 	}
 
 	GraphicContext&                       graphics;
@@ -1150,7 +1202,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	ResetBindings();
 }
 
-void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
+bool RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
                                                 const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
                                                 uint64_t shader_hash, vk::Buffer& dispatch_buffer,
                                                 uint64_t& dispatch_offset) {
@@ -1170,7 +1222,7 @@ void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 			Common::HackNotice::Report("indirect dispatch group count clamped to maxComputeWorkGroupCount",
 			                           "RenderExecutor::DispatchIndirect", shader_hash, 0);
 		}
-		return;
+		return false;
 	}
 	const std::array<uint32_t, 8> scratch_init {};
 	const auto scratch_offset =
@@ -1193,6 +1245,7 @@ void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 	ThreadPass(m_indirect_thread_pass, m_context).Record(buffer.Handle(), infos, push, shader_hash);
 	dispatch_buffer = stream.Handle();
 	dispatch_offset = scratch_offset;
+	return true;
 }
 
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
@@ -1305,8 +1358,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 		vk::Buffer dispatch_buffer = nullptr;
 		uint64_t   dispatch_offset = 0;
-		RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, args, shared_groups, program.shader_hash,
-		                           dispatch_buffer, dispatch_offset);
+		const bool args_synced = RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, args, shared_groups,
+		                                                    program.shader_hash, dispatch_buffer, dispatch_offset);
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
 #if defined(ANYPS5_KYTY)
@@ -1325,14 +1378,16 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			if (has_storage_writes) {
 				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 			}
-			vk::MemoryBarrier barrier {};
-			barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-			barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-			vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-			                              vk::PipelineStageFlagBits::eComputeShader |
-			                              vk::PipelineStageFlagBits::eTransfer,
-			                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-			                          1, &barrier, 0, nullptr, 0, nullptr);
+			if (!args_synced) {
+				vk::MemoryBarrier barrier {};
+				barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+				barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+				vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+				                              vk::PipelineStageFlagBits::eComputeShader |
+				                              vk::PipelineStageFlagBits::eTransfer,
+				                          vk::PipelineStageFlagBits::eDrawIndirect, {},
+				                          1, &barrier, 0, nullptr, 0, nullptr);
+			}
 		}
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 		pipeline.last_use = PipelineCache::UseClock();
