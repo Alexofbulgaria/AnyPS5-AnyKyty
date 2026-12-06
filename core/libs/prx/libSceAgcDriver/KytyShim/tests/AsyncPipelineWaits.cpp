@@ -2244,12 +2244,12 @@ extern "C" int RunKytyAsyncPipelineSigtermTest() {
 #endif
 }
 
-extern "C" int RunKytyAsyncPipelineWaitsTest() {
+static int RunAsyncPipelineWaits(bool graphics_unlock_only) {
 	try {
 		const Common::SoftExitScope soft_exit;
 		Common::InitializeThreads();
 		KytyShim::StartRuntime();
-		BoundedRendererShutdown();
+		if (!graphics_unlock_only) BoundedRendererShutdown();
 		if (g_failures != 0) return 1;
 		{
 			Device      device;
@@ -2261,7 +2261,11 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 				             error.c_str());
 				return required ? 1 : 77;
 			}
-			if (Run(device.graphics) != 0) return 1;
+			if (graphics_unlock_only) {
+				GenericGraphicsUnlocksProgramLock(device.graphics);
+			} else if (Run(device.graphics) != 0) {
+				return 1;
+			}
 		}
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", Name);
@@ -2270,4 +2274,12 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 		std::fprintf(stderr, "FAILED: %s: %s\n", Name, error.what());
 		return 1;
 	}
+}
+
+extern "C" int RunKytyAsyncPipelineWaitsTest() {
+	return RunAsyncPipelineWaits(false);
+}
+
+extern "C" int RunKytyGenericGraphicsUnlockTest() {
+	return RunAsyncPipelineWaits(true);
 }
