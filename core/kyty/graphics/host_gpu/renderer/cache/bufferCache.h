@@ -689,10 +689,9 @@ private:
 	static constexpr size_t        AheadMirrorRequestCapacity = 512;
 	struct AheadMirrorEntry {
 		std::atomic<uint64_t> seq {0};
-		uint64_t              line = 0;
-		uint32_t              slot = 0;
-		uint64_t              copy_tick = 0;
-		uint64_t              write_epoch = 0;
+		std::atomic<uint64_t> line {0};
+		std::atomic<uint32_t> slot {0};
+		std::atomic<uint64_t> copy_tick {0};
 	};
 	struct AheadMirrorRequests {
 		std::array<uint64_t, AheadMirrorRequestCapacity> lines {};
@@ -721,9 +720,8 @@ private:
 	std::unique_ptr<AheadMirrorEntry[]> m_ahead_mirror_table = std::make_unique<AheadMirrorEntry[]>(AheadMirrorSlots);
 	mutable AheadMirrorRequests         m_ahead_mirror_requests {};
 	std::atomic<const uint8_t*>         m_ahead_mirror_mapped {nullptr};
-	std::atomic<uint64_t>               m_ahead_write_epoch {1};
 	std::atomic<uint64_t>               m_ahead_mirror_active {0};
-	void PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t copy_tick, uint64_t write_epoch) noexcept;
+	void PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t copy_tick) noexcept;
 	void InvalidateAheadMirrorLine(uint64_t line) noexcept;
 	void InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept;
 	StreamBuffer                                      m_staging_buffer;

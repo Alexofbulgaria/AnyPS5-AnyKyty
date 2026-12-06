@@ -3264,12 +3264,11 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 	}
 	if (m_mirror && m_mirror->IsCoherent()) {
 		m_ahead_mirror_mapped.store(mapped, std::memory_order_release);
-		const auto epoch = m_ahead_write_epoch.load(std::memory_order_relaxed);
 		for (auto line = first; line < last; line += MirrorLineSize) {
 			if (m_gpu_modified_ranges.Intersects(line, MirrorLineSize)) {
 				const auto it = m_mirror_lines.find(line);
 				if (it != m_mirror_lines.end() && it->second.tick != 0) {
-					PublishAheadMirrorLine(line, it->second.slot, it->second.tick, epoch);
+					PublishAheadMirrorLine(line, it->second.slot, it->second.tick);
 				}
 			}
 		}
@@ -3326,7 +3325,6 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
 	                       nullptr);
 	std::vector<vk::BufferCopy> copies;
-	const auto epoch    = m_ahead_write_epoch.load(std::memory_order_relaxed);
 	const bool publish  = m_ahead_mirror_mapped.load(std::memory_order_relaxed) != nullptr;
 	for (const auto line: m_mirror_dirty) {
 		const auto it = m_mirror_lines.find(line);
@@ -3336,7 +3334,7 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 		copies.push_back({m_storage->Offset(line), uint64_t {it->second.slot} * MirrorLineSize, MirrorLineSize});
 		it->second.tick = tick;
 		if (publish) {
-			PublishAheadMirrorLine(line, it->second.slot, tick, epoch);
+			PublishAheadMirrorLine(line, it->second.slot, tick);
 		}
 	}
 	CopyMirror(*m_guest_mirror, native, m_mirror->Handle(), copies, MirrorCopy::Download);
@@ -3358,17 +3356,17 @@ constexpr size_t AheadMirrorHash(uint64_t line) noexcept {
 
 }
 
-void BufferCache::PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t copy_tick, uint64_t write_epoch) noexcept {
+void BufferCache::PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t copy_tick) noexcept {
 	const auto base   = AheadMirrorHash(line) & (AheadMirrorSlots - 1);
 	size_t     target = AheadMirrorSlots;
 	for (size_t probe = 0; probe < AheadMirrorProbes; probe++) {
 		const auto idx   = (base + probe) & (AheadMirrorSlots - 1);
 		const auto& entry = m_ahead_mirror_table[idx];
-		if (entry.copy_tick == 0) {
+		if (entry.copy_tick.load(std::memory_order_relaxed) == 0) {
 			if (target == AheadMirrorSlots) target = idx;
 			continue;
 		}
-		if (entry.line == line) {
+		if (entry.line.load(std::memory_order_relaxed) == line) {
 			target = idx;
 			break;
 		}
@@ -3377,14 +3375,13 @@ void BufferCache::PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t 
 		target = base;
 	}
 	auto&      entry     = m_ahead_mirror_table[target];
-	const bool was_empty = entry.copy_tick == 0;
+	const bool was_empty = entry.copy_tick.load(std::memory_order_relaxed) == 0;
 	const auto seq       = entry.seq.load(std::memory_order_relaxed);
-	entry.seq.store(seq + 1, std::memory_order_release);
+	entry.seq.store(seq + 1, std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_release);
-	entry.line        = line;
-	entry.slot        = slot;
-	entry.copy_tick   = copy_tick;
-	entry.write_epoch = write_epoch;
+	entry.line.store(line, std::memory_order_relaxed);
+	entry.slot.store(slot, std::memory_order_relaxed);
+	entry.copy_tick.store(copy_tick, std::memory_order_relaxed);
 	entry.seq.store(seq + 2, std::memory_order_release);
 	if (was_empty) {
 		m_ahead_mirror_active.fetch_add(1, std::memory_order_relaxed);
@@ -3396,19 +3393,24 @@ void BufferCache::InvalidateAheadMirrorLine(uint64_t line) noexcept {
 	const auto base = AheadMirrorHash(line) & (AheadMirrorSlots - 1);
 	for (size_t probe = 0; probe < AheadMirrorProbes; probe++) {
 		auto& entry = m_ahead_mirror_table[(base + probe) & (AheadMirrorSlots - 1)];
-		if (entry.copy_tick == 0 || entry.line != line) continue;
+		if (entry.copy_tick.load(std::memory_order_relaxed) == 0 || entry.line.load(std::memory_order_relaxed) != line) {
+			continue;
+		}
 		const auto seq = entry.seq.load(std::memory_order_relaxed);
-		entry.seq.store(seq + 1, std::memory_order_release);
+		entry.seq.store(seq + 1, std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_release);
-		entry.copy_tick = 0;
-		entry.line      = 0;
+		entry.copy_tick.store(0, std::memory_order_relaxed);
+		entry.line.store(0, std::memory_order_relaxed);
 		entry.seq.store(seq + 2, std::memory_order_release);
 		m_ahead_mirror_active.fetch_sub(1, std::memory_order_relaxed);
 	}
 }
 
 void BufferCache::InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept {
-	if (size == 0 || m_ahead_mirror_active.load(std::memory_order_relaxed) == 0 || m_mirror_lines.empty()) return;
+	if (size == 0 || !GuestGpu::IsGpuThread() || m_ahead_mirror_active.load(std::memory_order_relaxed) == 0 ||
+	    m_mirror_lines.empty()) {
+		return;
+	}
 	const auto first = Common::AlignDown(vaddr, MirrorLineSize);
 	const auto last  = size > UINT64_MAX - vaddr ? UINT64_MAX : Common::AlignUp(vaddr + size, MirrorLineSize);
 	if (last <= first || last <= m_mirror_lines.begin()->first || first > m_mirror_lines.rbegin()->first) return;
@@ -3429,7 +3431,6 @@ bool BufferCache::TryReadAheadMirrored(uint64_t vaddr, void* data, uint64_t size
 		return false;
 	}
 	const auto completed_tick = m_scheduler.GetMasterSemaphore().KnownGpuTick();
-	const auto epoch          = m_ahead_write_epoch.load(std::memory_order_acquire);
 	const auto first          = Common::AlignDown(vaddr, MirrorLineSize);
 	const auto last           = Common::AlignUp(vaddr + size, MirrorLineSize);
 	for (auto line = first; line < last; line += MirrorLineSize) {
@@ -3440,14 +3441,13 @@ bool BufferCache::TryReadAheadMirrored(uint64_t vaddr, void* data, uint64_t size
 			for (uint32_t attempt = 0; attempt < 2; attempt++) {
 				const auto s1 = entry.seq.load(std::memory_order_acquire);
 				if ((s1 & 1u) != 0) continue;
-				const auto entry_line  = entry.line;
-				const auto slot        = entry.slot;
-				const auto copy_tick   = entry.copy_tick;
-				const auto write_epoch = entry.write_epoch;
+				const auto entry_line = entry.line.load(std::memory_order_relaxed);
+				const auto slot       = entry.slot.load(std::memory_order_relaxed);
+				const auto copy_tick  = entry.copy_tick.load(std::memory_order_relaxed);
 				std::atomic_thread_fence(std::memory_order_acquire);
-				const auto s2 = entry.seq.load(std::memory_order_acquire);
+				const auto s2 = entry.seq.load(std::memory_order_relaxed);
 				if (s1 != s2) continue;
-				if (copy_tick != 0 && entry_line == line && write_epoch == epoch && copy_tick <= completed_tick) {
+				if (copy_tick != 0 && entry_line == line && copy_tick <= completed_tick) {
 					const auto chunk_begin = std::max(vaddr, line);
 					const auto chunk_end   = std::min(vaddr + size, line + MirrorLineSize);
 					const auto offset      = uint64_t {slot} * MirrorLineSize + (chunk_begin - line);
