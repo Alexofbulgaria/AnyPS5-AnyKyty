@@ -82,6 +82,13 @@ class ElfShaderBindingTests(unittest.TestCase):
         self.assertEqual(len(tables), 2)
         self.assertFalse(calls)
 
+    def test_a_windows_executable_names_the_elf_to_give(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "game.exe"
+            image.write_bytes(b"MZ" + bytes(4094))
+            with self.assertRaisesRegex(ValueError, "Windows executable.*unwrap_self.py"):
+                discover(image, {}, hash_code)
+
 
 if __name__ == "__main__":
     unittest.main()

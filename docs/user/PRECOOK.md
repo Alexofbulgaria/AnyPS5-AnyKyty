@@ -110,7 +110,7 @@ python3 $ANYKYTY/tools/precache/precache --binary $BUILD/precache-tool/kyty_prec
 ```
 
 - Point `ASSETS` at the title's **real** data folder, not a tree of symbolic links such as `$GAME/app0` when `app0` links into the dump: `inventory` does not follow links inside the assets tree and refuses a folder that contains them.
-- `--auto-bindings` takes the relinked executable of the title and recovers the shader headers that are not stored next to their code.
+- `--auto-bindings` takes the relinked executable of the title and recovers the shader headers that are not stored next to their code. It reads ELF relocations, so on Windows, where the converted executable is a PE `game.exe`, give it the eboot ELF that `tools/unwrap_self.py` wrote instead.
 - `--graphics-bundle` takes the title's `SGD5` effect bundle: a loose shader bundle file or shader archive inside `$ASSETS` holding 4096-byte-aligned `SGD5` shader/effect records (`sgaProg`). It lets the graphics stage libraries be prepared too. Leave it out for a title that ships no `SGD5` bundle: its graphics stages are then built in game when first drawn.
 - The output folder must not exist. A scan reads the whole data folder, so give it a fast disk (4 minutes on a fast SSD for a large title, up to a quarter of an hour on slower storage).
 

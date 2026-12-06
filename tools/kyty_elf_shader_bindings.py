@@ -31,6 +31,9 @@ CREATE_CALL = re.compile(rb"\x48\x8d\x35....\x48\x8d\x15....\xe8....|\x48\x8d\x1
 
 class LinkedImage:
     def __init__(self, data):
+        if data[:2] == b"MZ":
+            raise ValueError("expected an ELF, got a Windows executable: give the title's ELF, "
+                             "the eboot ELF tools/unwrap_self.py wrote before the Windows conversion")
         if data[:4] != b"\x7fELF":
             raise ValueError("expected a locally relinked ELF")
         _, _, headers = parse_elf_at(data, 0)
