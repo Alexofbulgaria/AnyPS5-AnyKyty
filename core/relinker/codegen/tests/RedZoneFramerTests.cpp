@@ -395,6 +395,64 @@ void leavesSegmentRelativeAccessesInPlace() {
     require(report.Framed == 0 && !report.Skipped.empty(), "a leaf whose only entry site would move an fs-relative load was not reported as skipped");
 }
 
+const std::vector<std::uint8_t> LoadFsZero{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+const std::vector<std::uint8_t> SetByteAtRdi{0xc6, 0x87, 0x61, 0x04, 0x00, 0x00, 0x01};
+
+Codegen::RedZoneFrameReport frameOne(const std::vector<std::uint8_t>& function) {
+    const auto input = image({function});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    return report;
+}
+
+void marksOnlyTheInstructionsThatReachAValueBelowRsp() {
+    std::vector<std::uint8_t> body = LoadFsZero;
+    append(body, {0x48, 0x85, 0xc0, 0x74, static_cast<std::uint8_t>(StoreBelowRsp.size() + LoadBelowRsp.size())});
+    append(body, StoreBelowRsp);
+    append(body, LoadBelowRsp);
+    append(body, SetByteAtRdi);
+    const auto report = frameOne(framelessLeaf({}, body, Ret));
+    require(report.Framed == 0 && report.Unframed.size() == 1 && report.Unframed[0].Live, "a skipped leaf with plain control flow got no live spans");
+    const auto& live = *report.Unframed[0].Live;
+    const auto begin = Base + 0x40;
+    const auto lastRead = begin + LoadFsZero.size() + 5 + StoreBelowRsp.size() + LoadBelowRsp.size();
+    require(live.size() == 1 && live[0].Begin == begin && live[0].End == lastRead, "the live span does not end at the last read below rsp");
+}
+
+void keepsTheBranchesThatLeaveALeafLive() {
+    std::vector<std::uint8_t> body = LoadFsZero;
+    append(body, StoreBelowRsp);
+    append(body, LoadBelowRsp);
+    const auto branch = 0x40 + body.size();
+    const auto displacement = static_cast<std::int32_t>(0) - static_cast<std::int32_t>(branch + 6);
+    append(body, {0x0f, 0x85, static_cast<std::uint8_t>(displacement), static_cast<std::uint8_t>(displacement >> 8), static_cast<std::uint8_t>(displacement >> 16), static_cast<std::uint8_t>(displacement >> 24)});
+    append(body, SetByteAtRdi);
+    const auto report = frameOne(framelessLeaf({}, body, Ret));
+    require(report.Unframed.size() == 1 && report.Unframed[0].Live, "a skipped leaf that branches out got no live spans");
+    const auto& live = *report.Unframed[0].Live;
+    require(live.size() == 1 && live[0].Begin == Base + 0x40 && live[0].End == Base + branch + 6, "a branch out of the leaf, after which its caller may still read below rsp, was left out of the live span");
+}
+
+void keepsTheWholeLeafWhenItsFlowIsUnknown() {
+    std::vector<std::uint8_t> body = LoadFsZero;
+    append(body, StoreBelowRsp);
+    append(body, LoadBelowRsp);
+    append(body, SetByteAtRdi);
+    const auto indirect = frameOne(framelessLeaf({}, body, {0xff, 0xe0}));
+    require(indirect.Unframed.size() == 1 && !indirect.Unframed[0].Live, "a skipped leaf with an indirect jump was narrowed");
+    std::vector<std::uint8_t> copied = body;
+    append(copied, {0x48, 0x89, 0xe0});
+    const auto copiesRsp = frameOne(framelessLeaf({}, copied, Ret));
+    require(copiesRsp.Unframed.size() == 1 && !copiesRsp.Unframed[0].Live, "a skipped leaf that copies rsp was narrowed");
+    std::vector<std::uint8_t> trapped = body;
+    trapped.push_back(0xcc);
+    append(trapped, LoadBelowRsp);
+    const auto afterTrap = frameOne(framelessLeaf({}, trapped, Ret));
+    const auto& range = afterTrap.Unframed.at(0);
+    require(range.Live && range.Live->size() == 1 && range.Live->front().Begin == range.Begin && range.Live->front().End == range.End, "code after an int3 that the scan did not reach was left out of the live spans");
+}
+
 void skipsFragmentsThatPopWithoutPushing() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1335,6 +1393,9 @@ int main() {
         widensAShortFramePointerPrologue();
         framesLeavesWithoutPushes();
         leavesSegmentRelativeAccessesInPlace();
+        marksOnlyTheInstructionsThatReachAValueBelowRsp();
+        keepsTheBranchesThatLeaveALeafLive();
+        keepsTheWholeLeafWhenItsFlowIsUnknown();
         skipsFragmentsThatPopWithoutPushing();
         framesLeavesEnteredByATailJump();
         framesLeavesReadingAh();

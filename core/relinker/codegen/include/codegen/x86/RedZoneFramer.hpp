@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,7 @@ struct RedZoneUnframed {
     std::uint64_t End = 0;
     std::string Reason;
     std::string FirstReason;
+    std::optional<std::vector<RedZoneFunction>> Live;
 };
 
 struct RedZoneSiteEdit {
