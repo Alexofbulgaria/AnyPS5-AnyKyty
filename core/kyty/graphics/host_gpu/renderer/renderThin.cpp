@@ -552,9 +552,10 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 
 	vk::Buffer dispatch_buffer = nullptr;
 	uint64_t   dispatch_offset = 0;
+	bool       args_synced     = false;
 	if (args_addr != 0) {
-		RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, indirect_args, 0, bound.module->info.shader_hash,
-		                           dispatch_buffer, dispatch_offset);
+		args_synced = RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, indirect_args, 0,
+		                                         bound.module->info.shader_hash, dispatch_buffer, dispatch_offset);
 	}
 
 	const std::array<std::span<const uint32_t>, 2>                 shader_data_spans {shader_data, {}};
@@ -581,7 +582,7 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 		if (bound.writes) {
 			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		}
-		if (args_addr != 0) {
+		if (args_addr != 0 && !args_synced) {
 			vk::MemoryBarrier barrier {};
 			barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
 			barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
