@@ -583,6 +583,11 @@ public:
             for (std::size_t i = 0; i < taskCount; ++i) fn(i);
             return;
         }
+        std::unique_lock dispatchLock(dispatchMutex_, std::try_to_lock);
+        if (!dispatchLock.owns_lock()) {
+            for (std::size_t i = 0; i < taskCount; ++i) fn(i);
+            return;
+        }
         EnsureStarted();
         std::atomic<std::size_t> next{0};
         std::mutex doneMutex;
@@ -651,6 +656,7 @@ private:
     }
 
     std::once_flag started_;
+    std::mutex dispatchMutex_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::uint64_t generation_ = 0;
