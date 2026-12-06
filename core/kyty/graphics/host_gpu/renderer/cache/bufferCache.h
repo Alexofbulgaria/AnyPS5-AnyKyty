@@ -197,6 +197,7 @@ public:
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] bool TryReadAheadMirrored(uint64_t vaddr, void* data, uint64_t size) const noexcept;
 	struct ReadbackBulkStore {
 		uint64_t begin;
 		uint64_t size;
@@ -212,8 +213,17 @@ public:
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
+	struct GpuLabelToken {
+		uint64_t address       = 0;
+		uint64_t size          = 0;
+		uint64_t seq           = 0;
+		uint64_t mapping_epoch = 0;
+		uint64_t bda_epoch     = 0;
+		uint64_t value         = 0;
+	};
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
-	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size);
+	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token = nullptr);
+	void               CompleteGpuLabel(const GpuLabelToken& token);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
 	}
@@ -293,7 +303,9 @@ public:
 	[[nodiscard]] uint64_t RegisterEpoch() const { return m_register_epoch; }
 	[[nodiscard]] bool HasKeptPages() const noexcept { return m_kept_pages; }
 	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_epochs.Generation(); }
-	[[nodiscard]] uint64_t DeviceAddressWriteEpoch() const noexcept { return m_device_address_epoch; }
+	[[nodiscard]] uint64_t DeviceAddressWriteEpoch() const noexcept {
+		return m_device_address_epoch.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] bool GpuUnwrittenSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
 		return m_gpu_write_epochs.UnwrittenSince(epoch, vaddr, size) || NeverGpuWritten(vaddr, size);
 	}
@@ -347,7 +359,7 @@ public:
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
 		if (tracking != BdaWriteTracking::ExplicitRanges) NoteHeapShaderWrites();
 		m_device_address_pending = true;
-		++m_device_address_epoch;
+		m_device_address_epoch.fetch_add(1, std::memory_order_release);
 	}
 
 private:
@@ -409,7 +421,12 @@ private:
 	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr,
 	                                  const InFlightReadback* reserve_inflight = nullptr);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] uint64_t ReadAheadSize(uint64_t vaddr, uint64_t size) const;
+	struct ReadAheadSpan {
+		uint64_t begin = 0;
+		uint64_t size  = 0;
+	};
+	[[nodiscard]] ReadAheadSpan ReadAheadRange(uint64_t vaddr, uint64_t size) const;
+	[[nodiscard]] uint64_t ReadAheadCpSize(uint64_t vaddr, uint64_t size, uint64_t forward_limit) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
 	void ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault, bool command_processor);
 	[[nodiscard]] uint64_t InFlightReadbackTick(uint64_t begin, uint64_t end) const;
@@ -446,6 +463,7 @@ private:
 	void WriteWaitLabel(uint64_t address, uint32_t value);
 	void InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
+		InvalidateAheadMirror(vaddr, size);
 		InvalidateGpuOrderedLabels(vaddr, size);
 		if (!m_wait_labels.empty()) {
 			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
@@ -587,9 +605,17 @@ private:
 		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
+	struct PendingGpuLabel {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		uint64_t seq     = 0;
+	};
+	std::vector<PendingGpuLabel>                      m_pending_gpu_labels;
+	uint64_t                                          m_gpu_label_seq          = 0;
+	void InvalidatePendingGpuLabelsLocked(uint64_t vaddr, uint64_t size) noexcept;
 	uint64_t                                          m_next_readback_batch    = 0;
 	uint64_t                                          m_device_address_tick    = 0;
-	uint64_t                                          m_device_address_epoch   = 0;
+	std::atomic<uint64_t>                             m_device_address_epoch {0};
 	bool                                              m_device_address_pending = false;
 	struct ReadbackQueue {
 		vk::CommandPool         pool    = nullptr;
@@ -600,6 +626,7 @@ private:
 		void                    Finish(GraphicContext& graphics);
 	};
 	ReadbackQueue m_readback;
+	std::mutex    m_readback_queue_mutex;
 	struct ReadbackQueueSlot {
 		ReadbackQueue     queue;
 		ReadbackPublication publication;
@@ -618,7 +645,12 @@ private:
 			uint64_t                    page = 0;
 			std::vector<vk::BufferCopy> copies;
 		};
-		std::vector<Follower> followers;
+		struct StorageCopyBatch {
+			vk::Buffer                  source = nullptr;
+			std::vector<vk::BufferCopy> copies;
+		};
+		std::vector<Follower>         followers;
+		std::vector<StorageCopyBatch> storage_copies;
 	};
 	void CompleteReadbackQueueRelease(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                                  bool is_write, ReadbackQueueSlot* slot,
@@ -676,6 +708,46 @@ private:
 	std::vector<uint32_t>          m_mirror_free_slots;
 	std::unique_ptr<Buffer>        m_mirror;
 	uint64_t                       m_mirror_uses      = 0;
+	static constexpr size_t        AheadMirrorSlots   = MaxMirrorLines;
+	static constexpr size_t        AheadMirrorProbes  = 8;
+	static constexpr size_t        AheadMirrorRequestCapacity = 512;
+	struct AheadMirrorEntry {
+		std::atomic<uint64_t> seq {0};
+		std::atomic<uint64_t> line {0};
+		std::atomic<uint32_t> slot {0};
+		std::atomic<uint64_t> copy_tick {0};
+	};
+	struct AheadMirrorRequests {
+		std::array<uint64_t, AheadMirrorRequestCapacity> lines {};
+		std::atomic<uint32_t>                            head {0};
+		std::atomic<uint32_t>                            tail {0};
+		void Push(uint64_t line) noexcept {
+			const auto t = tail.load(std::memory_order_relaxed);
+			const auto h = head.load(std::memory_order_acquire);
+			if (t - h >= AheadMirrorRequestCapacity) {
+				return;
+			}
+			lines[t % AheadMirrorRequestCapacity] = line;
+			tail.store(t + 1, std::memory_order_release);
+		}
+		[[nodiscard]] bool Pop(uint64_t& line) noexcept {
+			const auto h = head.load(std::memory_order_relaxed);
+			const auto t = tail.load(std::memory_order_acquire);
+			if (h == t) {
+				return false;
+			}
+			line = lines[h % AheadMirrorRequestCapacity];
+			head.store(h + 1, std::memory_order_release);
+			return true;
+		}
+	};
+	std::unique_ptr<AheadMirrorEntry[]> m_ahead_mirror_table = std::make_unique<AheadMirrorEntry[]>(AheadMirrorSlots);
+	mutable AheadMirrorRequests         m_ahead_mirror_requests {};
+	std::atomic<const uint8_t*>         m_ahead_mirror_mapped {nullptr};
+	std::atomic<uint64_t>               m_ahead_mirror_active {0};
+	void PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t copy_tick) noexcept;
+	void InvalidateAheadMirrorLine(uint64_t line) noexcept;
+	void InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept;
 	StreamBuffer                                      m_staging_buffer;
 	struct UploadBatch;
 	bool                                              m_upload_batching   = false;

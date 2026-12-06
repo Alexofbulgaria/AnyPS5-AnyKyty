@@ -19,6 +19,7 @@ public:
 		std::vector<uint64_t>   follower_pages;
 		std::atomic<bool>       copied {false};
 		std::atomic<bool>       released {false};
+		std::atomic<bool>       superseded {false};
 	};
 
 	using Ticket = std::shared_ptr<Request>;
@@ -44,6 +45,8 @@ public:
 	static void Wait(const Ticket& request) {
 		request->released.wait(false, std::memory_order_acquire);
 	}
+
+	[[nodiscard]] Ticket Current() const { return m_current.load(std::memory_order_acquire); }
 
 	void Finish(const Ticket& request) {
 		auto expected = request;

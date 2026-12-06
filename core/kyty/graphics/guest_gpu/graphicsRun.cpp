@@ -355,6 +355,29 @@ uint64_t GuestGpu::WaitForOrderedOperations(uint64_t begin, uint64_t end) {
 	return m_emitted - std::max(needed, m_executed.Load());
 }
 
+uint64_t GuestGpu::UnorderedForwardLimit(uint64_t begin, uint64_t limit) {
+	EXIT_IF(!g_cp_thread);
+	if (limit <= begin) {
+		return begin;
+	}
+	ForgetPublishedWrites();
+	for (size_t i = 0; i < m_pending_count; i++) {
+		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
+		if (write.size == 0 || IsPublished(write)) {
+			continue;
+		}
+		const auto write_end = UINT64_MAX - write.address < write.size ? UINT64_MAX : write.address + write.size;
+		if (write.address < limit && begin < write_end) {
+			const auto stop = Common::AlignDown(write.address, TRACKER_PAGE_SIZE);
+			if (stop <= begin) {
+				return begin;
+			}
+			limit = std::min(limit, stop);
+		}
+	}
+	return limit;
+}
+
 void GuestGpu::PostUrgentCommandSync(Common::UniqueFunction<void>&& command, bool drain_copies) {
 	std::binary_semaphore done {0};
 	PostUrgentCommand([operation = std::move(command), &done]() mutable {
@@ -4046,12 +4069,14 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			const uint32_t value32 = static_cast<uint32_t>(data);
 			const void*    payload = data_sel == 1 ? static_cast<const void*>(&value32)
 			                                       : static_cast<const void*>(&data);
-			if (buffers.WriteGpuLabel(vaddr, payload, size)) {
+			BufferCache::GpuLabelToken token {};
+			if (buffers.WriteGpuLabel(vaddr, payload, size, &token)) {
 				g_label_stats.gpu_ordered.fetch_add(1, std::memory_order_relaxed);
 				NoteLabelAddress(vaddr);
 				g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 				GetScheduler().DeferLabelWrite(
-				    [this, publication] {
+				    [this, token, publication] {
+					    m_renderer.GetBufferCache().CompleteGpuLabel(token);
 					    g_deferred_labels.fetch_sub(1, std::memory_order_release);
 					    if (publication) {
 						    publication->store(true, std::memory_order_release);
