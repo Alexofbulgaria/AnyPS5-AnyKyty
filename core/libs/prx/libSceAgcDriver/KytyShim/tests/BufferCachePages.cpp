@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
@@ -572,6 +573,40 @@ int Report(const char* failure) {
 	return 1;
 }
 
+const char* CheckReadViewKeepsMirrorInUse(RenderContext& renderer, uint64_t address) {
+	namespace IR = ShaderRecompiler::IR;
+	auto& executor = renderer.GetRenderExecutor();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& cache = renderer.GetBufferCache();
+	auto& mirror = *cache.GetGuestMirror();
+	ShaderModule module;
+	module.info.stage = ShaderType::Compute;
+	module.info.info.buffers.push_back({.descriptor_index = 0, .read = true});
+	module.info.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::Buffers)] = 1;
+	IR::ResourceSnapshot snapshot;
+	ShaderStageRuntime runtime {.module = &module, .resources = &snapshot};
+	PreparedBindings prepared;
+	prepared.runtime = &runtime;
+	prepared.buffer_sources.push_back({address, Block});
+	prepared.shader_data.resize(module.info.bindings.ShaderDataDwords());
+	const auto tick = scheduler.CurrentTick();
+	executor.RebindBuffers(prepared);
+	const auto view = prepared.buffers.front();
+	scheduler.Wait(tick);
+	mirror.WaitIdle();
+	mirror.Age(1);
+	GuestMirror::Runs candidates;
+	const auto covers_buffer = [&](uint64_t block) { return block <= address && address - block < mirror.BlockSize(); };
+	mirror.PickCold(mirror.BlockSize(), 2, candidates, covers_buffer);
+	if (candidates.empty()) return "the mirror eviction control could not find the unused block";
+	module.info.stage = ShaderType::Pixel;
+	executor.RebindBuffers(prepared);
+	if (prepared.buffers.front() != view) return "graphics and compute returned different read-only mirror views";
+	mirror.PickCold(mirror.BlockSize(), 2, candidates, covers_buffer);
+	if (!candidates.empty()) return "a cross-tick reuse left an active mirror block eligible for eviction";
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -583,6 +618,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	const auto first = BlockAt(address, 0);
 	(void)buffers.ObtainRange(first, Block, false, false);
 	int failures = Report(buffers.IsRegionCpuDirty(first, Block) ? "a buffer read did not leave its pages clean" : nullptr);
+	if (failures == 0) {
+		failures += Report(CheckReadViewKeepsMirrorInUse(renderer, first));
+	}
 	if (failures == 0) {
 		failures += Report(CheckReadbackCopyAttribution(buffers, first));
 	}
