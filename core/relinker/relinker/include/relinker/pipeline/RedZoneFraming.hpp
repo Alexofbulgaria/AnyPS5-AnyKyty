@@ -44,6 +44,7 @@ inline constexpr std::size_t RedZoneTableEntryBytes = 8;
 
 RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message);
 bool RedZoneFramingComplete(const RedZoneFramingResult& result);
+std::vector<RedZoneAddressRange> RedZoneUnframedRanges(const std::vector<Codegen::RedZoneUnframed>& unframed);
 std::optional<std::vector<RedZoneRvaRange>> RedZoneRvaRanges(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const RedZoneFramingResult& result);
 bool MarkRedZoneFramed(std::vector<std::uint8_t>& image, const std::vector<RedZoneRvaRange>& unframed = {});
 

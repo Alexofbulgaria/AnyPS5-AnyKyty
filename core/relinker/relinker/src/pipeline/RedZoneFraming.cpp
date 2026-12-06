@@ -77,12 +77,27 @@ RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const s
         text << '\n';
         say(text);
     }
-    std::vector<RedZoneAddressRange> ranges;
-    for (const auto& range : report.Unframed) if (range.End > range.Begin) ranges.push_back({range.Begin, range.End});
-    std::sort(ranges.begin(), ranges.end(), [](const RedZoneAddressRange& left, const RedZoneAddressRange& right) { return left.Begin < right.Begin; });
-    for (const auto& range : ranges) {
-        if (!result.Unframed.empty() && range.Begin <= result.Unframed.back().End) result.Unframed.back().End = std::max(result.Unframed.back().End, range.End);
-        else result.Unframed.push_back(range);
+    result.Unframed = RedZoneUnframedRanges(report.Unframed);
+    std::size_t narrowed = 0;
+    std::uint64_t leafBytes = 0;
+    for (const auto& range : report.Unframed) {
+        if (!range.Live || range.End <= range.Begin) continue;
+        ++narrowed;
+        leafBytes += range.End - range.Begin;
+    }
+    if (narrowed != 0) {
+        std::uint64_t liveBytes = 0;
+        for (const auto& range : report.Unframed) {
+            if (!range.Live) continue;
+            for (const auto& span : *range.Live) {
+                const auto begin = std::max(span.Begin, range.Begin);
+                const auto end = std::min(span.End, range.End);
+                if (end > begin) liveBytes += end - begin;
+            }
+        }
+        std::ostringstream text;
+        text << prefix << ": " << narrowed << " of the " << report.Unframed.size() << " leaves left unframed (" << leafBytes << " bytes) keep only the " << liveBytes << " bytes of instructions from which a value below rsp can still be read in the mark\n";
+        say(text);
     }
     if (!result.Unframed.empty()) {
         std::uint64_t bytesLeft = 0;
@@ -93,6 +108,29 @@ RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const s
     }
     trampolines.insert(trampolines.end(), std::make_move_iterator(framed.begin()), std::make_move_iterator(framed.end()));
     return result;
+}
+
+std::vector<RedZoneAddressRange> RedZoneUnframedRanges(const std::vector<Codegen::RedZoneUnframed>& unframed) {
+    std::vector<RedZoneAddressRange> ranges;
+    for (const auto& range : unframed) {
+        if (range.End <= range.Begin) continue;
+        if (!range.Live) {
+            ranges.push_back({range.Begin, range.End});
+            continue;
+        }
+        for (const auto& span : *range.Live) {
+            const auto begin = std::max(span.Begin, range.Begin);
+            const auto end = std::min(span.End, range.End);
+            if (end > begin) ranges.push_back({begin, end});
+        }
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const RedZoneAddressRange& left, const RedZoneAddressRange& right) { return left.Begin < right.Begin; });
+    std::vector<RedZoneAddressRange> merged;
+    for (const auto& range : ranges) {
+        if (!merged.empty() && range.Begin <= merged.back().End) merged.back().End = std::max(merged.back().End, range.End);
+        else merged.push_back(range);
+    }
+    return merged;
 }
 
 bool RedZoneFramingComplete(const RedZoneFramingResult& result) {
